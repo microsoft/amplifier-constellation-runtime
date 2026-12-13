@@ -105,11 +105,26 @@ async fn serve_http(
     stream.read_exact(&mut body).await.unwrap();
     let message: Value = serde_json::from_slice(&body).unwrap();
     assert!(headers.contains("authorization: bearer fixture-only"));
-    if message["method"] != "initialize" {
+    let method = message["method"].as_str().unwrap();
+    if method != "initialize" && method != "server/discover" {
         assert!(headers.contains("mcp-session-id: fixture-session"));
     }
     requests.lock().await.push(message.clone());
-    let result = match message["method"].as_str().unwrap() {
+    if method == "server/discover" {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "error": {"code": -32601, "message": "Method not found"}
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.get_mut().write_all(response.as_bytes()).await;
+        return;
+    }
+    let result = match method {
         "initialize" => json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}),
         "tools/list" => json!({"tools":[
             {"name":"slow","inputSchema":{"type":"object"}},
@@ -177,7 +192,7 @@ async fn actual_http_tool_receives_cancellation_without_replay() {
     );
     let reports = tools.cancel_pending().await;
     assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].request_id, 3);
+    assert_eq!(reports[0].request_id, 4);
     assert_eq!(reports[0].transport, "http");
     assert!(reports[0].notification_sent);
     assert!(!reports[0].quarantined);
@@ -194,7 +209,7 @@ async fn actual_http_tool_receives_cancellation_without_replay() {
         .iter()
         .find(|r| r["method"] == "notifications/cancelled")
         .unwrap();
-    assert_eq!(cancellation["params"]["requestId"], 3);
+    assert_eq!(cancellation["params"]["requestId"], 4);
     assert!(cancellation.get("id").is_none());
     assert_eq!(
         requests
@@ -244,14 +259,17 @@ async fn interrupted_partial_stdio_frame_is_cancelled_and_quarantined() {
         r#"
 while IFS= read -r message; do
     case "$message" in
+        *'"method":"server/discover"'*)
+            printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}'
+            ;;
         *'"method":"initialize"'*)
-            printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}'
+            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-06-18"}}'
             ;;
         *'"method":"tools/list"'*)
-            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"slow","inputSchema":{"type":"object"}}]}}'
+            printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"slow","inputSchema":{"type":"object"}}]}}'
             ;;
         *'"method":"tools/call"'*)
-            printf '%s' '{"jsonrpc":"2.0","id":3,'
+            printf '%s' '{"jsonrpc":"2.0","id":4,'
             printf 'started' > "$FIXTURE_STARTED"
             ;;
         *'"method":"notifications/cancelled"'*)
@@ -292,7 +310,7 @@ done
     assert!(reports[0].outcome_uncertain);
     let notification: Value = serde_json::from_slice(&std::fs::read(cancelled).unwrap()).unwrap();
     assert_eq!(notification["method"], "notifications/cancelled");
-    assert_eq!(notification["params"]["requestId"], 3);
+    assert_eq!(notification["params"]["requestId"], 4);
 
     let error = tools.call("mcp_0_slow", json!({})).await.unwrap_err();
     assert!(error.to_string().contains("quarantined"));

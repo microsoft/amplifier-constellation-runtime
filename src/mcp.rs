@@ -1,8 +1,13 @@
 //! Session-local MCP connections. Credentials are never stored in session history.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, process::Stdio, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -11,6 +16,23 @@ use tokio::{
 
 const CANCEL_TIMEOUT: Duration = Duration::from_millis(500);
 const STDIO_CANCEL_GRACE: Duration = Duration::from_millis(100);
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+const LATEST_MODERN_VERSION: &str = "2026-07-28";
+const MODERN_PROTOCOL_VERSIONS: &[&str] = &["2026-07-28"];
+const HANDSHAKE_PROTOCOL_VERSIONS: &[&str] =
+    &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+const LEGACY_INITIALIZE_VERSION: &str = "2025-11-25";
+const UNSUPPORTED_PROTOCOL_VERSION_CODE: i64 = -32022;
+
+const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const META_CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
+const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+const EXT_TASKS: &str = "io.modelcontextprotocol/tasks";
+const X_MCP_HEADER_KEY: &str = "x-mcp-header";
+const MCP_PARAM_HEADER_PREFIX: &str = "Mcp-Param-";
 
 /// Model-only projection of a redundant MCP JSON text fallback. The original
 /// result remains in the durable transcript and ACP tool receipts. Only a
@@ -76,12 +98,38 @@ pub fn model_view(items: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// Non-secret negotiated server metadata captured during MCP discovery.
+#[derive(Debug, Clone)]
+pub struct ServerMetadata {
+    pub name: String,
+    pub index: usize,
+    pub protocol_version: String,
+    pub stateless: bool,
+    pub capabilities: Value,
+    pub instructions: Option<String>,
+    pub server_info: Option<Value>,
+    pub discover_ttl_ms: Option<u64>,
+    pub discover_cache_scope: Option<String>,
+    pub tools_ttl_ms: Option<u64>,
+    pub tools_cache_scope: Option<String>,
+}
+
 pub struct Tools {
     peers: Vec<Mutex<Connection>>,
     server_indices: Vec<usize>,
     pub tools: BTreeMap<String, Tool>,
+    pub servers: Vec<ServerMetadata>,
     pub unavailable: Vec<Value>,
 }
+
+enum ToolKind {
+    Call {
+        param_headers: Vec<(Vec<String>, String)>,
+    },
+    TasksGet,
+    TasksCancel,
+}
+
 pub struct Tool {
     pub server: String,
     pub name: String,
@@ -89,6 +137,7 @@ pub struct Tool {
     pub readonly: bool,
     pub endpoint: Option<String>,
     pub(crate) approval_binding: Option<String>,
+    kind: ToolKind,
     index: usize,
 }
 
@@ -120,18 +169,57 @@ enum Transport {
         url: String,
         headers: reqwest::header::HeaderMap,
         session: Option<String>,
-        protocol: String,
+        protocol: Option<String>,
+        modern: bool,
         approval_binding: String,
     },
     Stdio {
         child: Box<Child>,
         input: ChildStdin,
         output: BufReader<ChildStdout>,
+        protocol: Option<String>,
+        modern: bool,
         approval_binding: Option<String>,
         #[cfg(unix)]
         pid: u32,
     },
 }
+
+enum ExchangeResult {
+    /// Normal JSON-RPC message on HTTP 2xx or stdio, or `Value::Null` for notifications.
+    Message(Value),
+    /// JSON-RPC error object delivered on an HTTP 4xx status (e.g. 400 / 404).
+    HttpClientErrorJsonRpc(Value),
+    /// Bare HTTP 4xx rejection without a JSON-RPC error body.
+    HttpClientError(u16),
+}
+
+enum RequestError {
+    Rpc { code: Option<i64>, data: Value },
+    HttpClientError(u16),
+    Other(anyhow::Error),
+}
+
+impl RequestError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Rpc { .. } => anyhow!("MCP rejected the operation"),
+            Self::HttpClientError(status) => anyhow!("MCP request failed (HTTP {status})"),
+            Self::Other(err) => err,
+        }
+    }
+}
+
+struct NegotiatedSession {
+    protocol_version: String,
+    stateless: bool,
+    capabilities: Value,
+    instructions: Option<String>,
+    server_info: Option<Value>,
+    discover_ttl_ms: Option<u64>,
+    discover_cache_scope: Option<String>,
+}
+
 impl Drop for Transport {
     fn drop(&mut self) {
         if let Self::Stdio {
@@ -149,6 +237,257 @@ impl Drop for Transport {
         }
     }
 }
+
+fn client_info_value() -> Value {
+    json!({
+        "name": "agent-runtime",
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+}
+
+fn modern_client_capabilities_value() -> Value {
+    json!({
+        "extensions": {
+            EXT_TASKS: {}
+        }
+    })
+}
+
+fn stamp_modern_meta(params: &Value, protocol_version: &str) -> Value {
+    let mut map = match params.as_object() {
+        Some(obj) => obj.clone(),
+        None => serde_json::Map::new(),
+    };
+    let mut meta = map
+        .get("_meta")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    meta.insert(META_PROTOCOL_VERSION.into(), json!(protocol_version));
+    meta.insert(META_CLIENT_INFO.into(), client_info_value());
+    meta.insert(
+        META_CLIENT_CAPABILITIES.into(),
+        modern_client_capabilities_value(),
+    );
+    map.insert("_meta".into(), Value::Object(meta));
+    Value::Object(map)
+}
+
+fn parse_ttl_ms(value: Option<&Value>) -> Option<u64> {
+    let value = value?;
+    if let Some(i) = value.as_i64() {
+        return Some(i.max(0) as u64);
+    }
+    if let Some(u) = value.as_u64() {
+        return Some(u);
+    }
+    if let Some(f) = value.as_f64()
+        && f.is_finite()
+    {
+        return Some(if f <= 0.0 { 0 } else { f as u64 });
+    }
+    None
+}
+
+fn parse_supported_versions(value: Option<&Value>) -> Option<Vec<String>> {
+    let arr = value?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(item.as_str()?.to_owned());
+    }
+    Some(out)
+}
+
+fn highest_mutual_modern_version(supported: &[String]) -> Option<&'static str> {
+    MODERN_PROTOCOL_VERSIONS
+        .iter()
+        .rev()
+        .copied()
+        .find(|v| supported.iter().any(|s| s == v))
+}
+
+fn has_handshake_version(supported: &[String]) -> bool {
+    supported
+        .iter()
+        .any(|s| HANDSHAKE_PROTOCOL_VERSIONS.contains(&s.as_str()))
+}
+
+fn name_bearing_header_value<'a>(method: &str, params: &'a Value) -> Option<&'a str> {
+    let key = match method {
+        "tools/call" | "prompts/get" | "events/poll" | "events/stream" => "name",
+        "resources/read" => "uri",
+        "tasks/get" | "tasks/update" | "tasks/cancel" => "taskId",
+        _ => return None,
+    };
+    params.get(key).and_then(Value::as_str)
+}
+
+pub(crate) fn encode_header_value(value: &str) -> String {
+    let header_safe = value.bytes().all(|b| (0x20..=0x7E).contains(&b));
+    let trimmed = value.trim() == value;
+    let looks_like_sentinel =
+        value.starts_with("=?base64?") && value.ends_with("?=") && value.len() >= 11;
+    if header_safe && trimmed && !looks_like_sentinel {
+        value.to_owned()
+    } else {
+        format!("=?base64?{}?=", STANDARD.encode(value.as_bytes()))
+    }
+}
+
+fn is_rfc9110_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Validate and extract `x-mcp-header` annotations from a tool's `inputSchema`.
+/// Returns `Err(reason)` if any annotation violates the 2026-07-28 spec; per
+/// spec, conforming clients drop tools with invalid `x-mcp-header` annotations.
+fn extract_x_mcp_headers(
+    input_schema: &Value,
+) -> std::result::Result<Vec<(Vec<String>, String)>, String> {
+    const SUBSCHEMA_SINGLE: &[&str] = &[
+        "items",
+        "contains",
+        "unevaluatedItems",
+        "additionalProperties",
+        "propertyNames",
+        "unevaluatedProperties",
+        "not",
+        "if",
+        "then",
+        "else",
+        "contentSchema",
+    ];
+    const SUBSCHEMA_LIST: &[&str] = &["allOf", "anyOf", "oneOf", "prefixItems"];
+    const SUBSCHEMA_MAP: &[&str] = &[
+        "patternProperties",
+        "dependentSchemas",
+        "$defs",
+        "definitions",
+    ];
+
+    let mut stack: Vec<(Option<Vec<String>>, &Value)> = vec![(Some(Vec::new()), input_schema)];
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<(Vec<String>, String)> = Vec::new();
+
+    while let Some((path, node)) = stack.pop() {
+        let Some(schema) = node.as_object() else {
+            continue;
+        };
+        if let Some(header) = schema.get(X_MCP_HEADER_KEY) {
+            let Some(prop_path) = path.as_ref().filter(|p| !p.is_empty()) else {
+                return Err(format!(
+                    "{X_MCP_HEADER_KEY} found at a schema position not reachable via a pure `properties` chain"
+                ));
+            };
+            let Some(token) = header.as_str() else {
+                return Err(format!("{X_MCP_HEADER_KEY} must be a string"));
+            };
+            if !is_rfc9110_token(token)
+                || reqwest::header::HeaderName::from_bytes(
+                    format!("{MCP_PARAM_HEADER_PREFIX}{token}").as_bytes(),
+                )
+                .is_err()
+            {
+                return Err(format!("{X_MCP_HEADER_KEY} is not a valid RFC 9110 token"));
+            }
+            let prop_type = schema.get("type").and_then(Value::as_str);
+            if !matches!(prop_type, Some("string" | "integer" | "boolean")) {
+                return Err(format!(
+                    "{X_MCP_HEADER_KEY} is only permitted on integer/string/boolean properties"
+                ));
+            }
+            let lower = token.to_ascii_lowercase();
+            if !seen.insert(lower) {
+                return Err(format!("duplicate {X_MCP_HEADER_KEY} token {token:?}"));
+            }
+            out.push((prop_path.clone(), token.to_owned()));
+        }
+
+        for (kw, val) in schema {
+            if kw == "properties"
+                && let Some(props) = val.as_object()
+            {
+                for (name, sub) in props {
+                    let next_path = path.as_ref().map(|p| {
+                        let mut next = p.clone();
+                        next.push(name.clone());
+                        next
+                    });
+                    stack.push((next_path, sub));
+                }
+            } else if SUBSCHEMA_SINGLE.contains(&kw.as_str()) {
+                stack.push((None, val));
+            } else if SUBSCHEMA_LIST.contains(&kw.as_str())
+                && let Some(items) = val.as_array()
+            {
+                for sub in items {
+                    stack.push((None, sub));
+                }
+            } else if SUBSCHEMA_MAP.contains(&kw.as_str())
+                && let Some(entries) = val.as_object()
+            {
+                for sub in entries.values() {
+                    stack.push((None, sub));
+                }
+            }
+        }
+    }
+
+    out.sort();
+    Ok(out)
+}
+
+fn build_mcp_param_headers(
+    param_headers: &[(Vec<String>, String)],
+    args: &Value,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (path, token) in param_headers {
+        let mut node = args;
+        for key in path {
+            let Some(obj) = node.as_object() else {
+                node = &Value::Null;
+                break;
+            };
+            node = obj.get(key).unwrap_or(&Value::Null);
+        }
+        let rendered = match node {
+            Value::Bool(true) => Some("true".to_owned()),
+            Value::Bool(false) => Some("false".to_owned()),
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        };
+        if let Some(rendered) = rendered {
+            out.push((
+                format!("{MCP_PARAM_HEADER_PREFIX}{token}"),
+                encode_header_value(&rendered),
+            ));
+        }
+    }
+    out
+}
+
 impl Tools {
     pub async fn connect(specs: &[Value]) -> Result<Self> {
         ensure!(specs.len() <= 8, "At most eight MCP servers per session");
@@ -156,6 +495,7 @@ impl Tools {
             peers: vec![],
             server_indices: vec![],
             tools: BTreeMap::new(),
+            servers: vec![],
             unavailable: vec![],
         };
         for (i, spec) in specs.iter().enumerate() {
@@ -169,17 +509,7 @@ impl Tools {
             let connection = async {
                 let mut definitions = BTreeMap::new();
                 let mut peer = Connection::open(spec).await?;
-                let init=peer.request("initialize",&json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"agent-runtime","version":env!("CARGO_PKG_VERSION")}})).await?;
-                if let Some(Transport::Http { protocol, .. }) = &mut peer.transport {
-                    let version = init["protocolVersion"]
-                        .as_str()
-                        .context("MCP protocol version missing")?;
-                    ensure!(
-                        ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"].contains(&version),
-                        "Unsupported MCP version"
-                    );
-                    *protocol = version.into();
-                }
+                let negotiated = peer.negotiate().await?;
                 let approval_binding = peer
                     .transport
                     .as_ref()
@@ -188,22 +518,53 @@ impl Tools {
                         crate::approval_policy::digest(
                             "mcp-protocol",
                             &json!({
-                        "connection":binding,"protocol":init["protocolVersion"]}),
+                                "connection": binding,
+                                "protocol": negotiated.protocol_version
+                            }),
                         )
                     });
-                peer.notify("notifications/initialized", json!({})).await?;
+                let endpoint = if spec["type"] == "http" {
+                    spec["url"].as_str().map(str::to_owned)
+                } else {
+                    None
+                };
                 let mut cursor = Value::Null;
+                let mut tools_ttl_ms = None;
+                let mut tools_cache_scope = None;
                 for _ in 0..8 {
                     let params = if cursor.is_null() {
                         json!({})
                     } else {
-                        json!({"cursor":cursor})
+                        json!({"cursor": cursor})
                     };
                     let list = peer.request("tools/list", &params).await?;
+                    if negotiated.stateless
+                        && let Some(rt) = list.get("resultType").and_then(Value::as_str)
+                    {
+                        ensure!(rt == "complete", "Unexpected MCP tools/list resultType");
+                    }
+                    if tools_ttl_ms.is_none() {
+                        tools_ttl_ms = parse_ttl_ms(list.get("ttlMs"));
+                    }
+                    if tools_cache_scope.is_none() {
+                        tools_cache_scope = list
+                            .get("cacheScope")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                    }
                     for tool in list["tools"]
                         .as_array()
                         .context("MCP did not return a tool list")?
                     {
+                        let param_headers = if negotiated.stateless {
+                            match extract_x_mcp_headers(&tool["inputSchema"]) {
+                                Ok(headers) => headers,
+                                // Per 2026-07-28 spec: clients MUST drop tools with invalid x-mcp-header annotations.
+                                Err(_) => continue,
+                            }
+                        } else {
+                            Vec::new()
+                        };
                         ensure!(definitions.len() < 120, "MCP tool budget exceeded");
                         let original = tool["name"].as_str().context("MCP tool name missing")?;
                         let alias = format!(
@@ -219,7 +580,13 @@ impl Tools {
                                 .collect::<String>()
                         );
                         ensure!(!definitions.contains_key(&alias), "MCP tool name collision");
-                        let definition = json!({"type":"function","name":alias,"description":format!("[{}] {}",name,tool["description"].as_str().unwrap_or(original)),"parameters":tool["inputSchema"],"strict":false});
+                        let definition = json!({
+                            "type": "function",
+                            "name": alias,
+                            "description": format!("[{}] {}", name, tool["description"].as_str().unwrap_or(original)),
+                            "parameters": tool["inputSchema"],
+                            "strict": false
+                        });
                         definitions.insert(
                             alias,
                             Tool {
@@ -227,12 +594,9 @@ impl Tools {
                                 name: original.into(),
                                 definition,
                                 readonly: tool["annotations"]["readOnlyHint"] == true,
-                                endpoint: if spec["type"] == "http" {
-                                    spec["url"].as_str().map(str::to_owned)
-                                } else {
-                                    None
-                                },
+                                endpoint: endpoint.clone(),
                                 approval_binding: approval_binding.clone(),
+                                kind: ToolKind::Call { param_headers },
                                 index,
                             },
                         );
@@ -243,7 +607,87 @@ impl Tools {
                     }
                 }
                 ensure!(cursor.is_null(), "MCP tool pages exceeded limit");
-                Ok::<_, anyhow::Error>((peer, definitions))
+
+                let supports_tasks = negotiated.stateless
+                    && negotiated
+                        .capabilities
+                        .get("extensions")
+                        .and_then(|e| e.get(EXT_TASKS))
+                        .is_some_and(Value::is_object);
+                if supports_tasks {
+                    let task_schema = json!({
+                        "type": "object",
+                        "properties": {
+                            "taskId": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 8192,
+                                "description": "The taskId returned by an earlier MCP task result."
+                            }
+                        },
+                        "required": ["taskId"],
+                        "additionalProperties": false
+                    });
+                    for (suffix, method, description, readonly, kind) in [
+                        (
+                            "tasks_get",
+                            "tasks/get",
+                            format!(
+                                "[{name}] Inspect the current status and result of an MCP task by taskId (tasks/get). Does not poll automatically."
+                            ),
+                            true,
+                            ToolKind::TasksGet,
+                        ),
+                        (
+                            "tasks_cancel",
+                            "tasks/cancel",
+                            format!(
+                                "[{name}] Request cancellation of a running MCP task by taskId (tasks/cancel)."
+                            ),
+                            false,
+                            ToolKind::TasksCancel,
+                        ),
+                    ] {
+                        ensure!(definitions.len() < 120, "MCP tool budget exceeded");
+                        let alias = format!("mcp_{i}_{suffix}");
+                        ensure!(!definitions.contains_key(&alias), "MCP tool name collision");
+                        let definition = json!({
+                            "type": "function",
+                            "name": alias,
+                            "description": description,
+                            "parameters": task_schema,
+                            "strict": false
+                        });
+                        definitions.insert(
+                            alias,
+                            Tool {
+                                server: name.into(),
+                                name: method.into(),
+                                definition,
+                                readonly,
+                                endpoint: endpoint.clone(),
+                                approval_binding: approval_binding.clone(),
+                                kind,
+                                index,
+                            },
+                        );
+                    }
+                }
+
+                let metadata = ServerMetadata {
+                    name: name.into(),
+                    index: i,
+                    protocol_version: negotiated.protocol_version,
+                    stateless: negotiated.stateless,
+                    capabilities: negotiated.capabilities,
+                    instructions: negotiated.instructions,
+                    server_info: negotiated.server_info,
+                    discover_ttl_ms: negotiated.discover_ttl_ms,
+                    discover_cache_scope: negotiated.discover_cache_scope,
+                    tools_ttl_ms,
+                    tools_cache_scope,
+                };
+                Ok::<_, anyhow::Error>((peer, definitions, metadata))
             };
             // Optional integrations must not hold unrelated sessions hostage. No
             // tool calls are retried: this timeout covers discovery only.
@@ -256,14 +700,24 @@ impl Tools {
                 connection.await
             };
             match result {
-                Ok((peer, definitions)) => {
-                    ensure!(set.tools.len() + definitions.len() <= 120, "MCP tool budget exceeded");
+                Ok((peer, definitions, metadata)) => {
+                    ensure!(
+                        set.tools.len() + definitions.len() <= 120,
+                        "MCP tool budget exceeded"
+                    );
                     set.tools.extend(definitions);
                     set.peers.push(Mutex::new(peer));
                     set.server_indices.push(i);
-                },
-                Err(_) if optional => set.unavailable.push(json!({"name":name,"status":"unavailable","retry":"Reconnect or reload the session to retry discovery. No tool operation was replayed."})),
-                Err(error) => return Err(error.context(format!("Required MCP server {name} could not connect"))),
+                    set.servers.push(metadata);
+                }
+                Err(_) if optional => set.unavailable.push(json!({
+                    "name": name,
+                    "status": "unavailable",
+                    "retry": "Reconnect or reload the session to retry discovery. No tool operation was replayed."
+                })),
+                Err(error) => {
+                    return Err(error.context(format!("Required MCP server {name} could not connect")));
+                }
             }
         }
         Ok(set)
@@ -300,6 +754,7 @@ impl Tools {
         .collect()
     }
 }
+
 impl Connection {
     async fn open(spec: &Value) -> Result<Self> {
         Ok(Self {
@@ -310,28 +765,178 @@ impl Connection {
         })
     }
 
+    fn set_negotiated(&mut self, protocol: Option<String>, modern: bool) {
+        if let Some(transport) = &mut self.transport {
+            transport.set_negotiated(protocol, modern);
+        }
+    }
+
+    async fn negotiate(&mut self) -> Result<NegotiatedSession> {
+        // Probe modern 2026-07-28 stateless discovery first.
+        self.set_negotiated(Some(LATEST_MODERN_VERSION.into()), true);
+        let probe = self
+            .send_request("server/discover", &json!({}), &[], DISCOVER_TIMEOUT)
+            .await;
+
+        match probe {
+            Ok(result) => {
+                if let Some(supported) = parse_supported_versions(result.get("supportedVersions"))
+                    && let Some(version) = highest_mutual_modern_version(&supported)
+                {
+                    self.set_negotiated(Some(version.into()), true);
+                    let capabilities = result
+                        .get("capabilities")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let instructions = result
+                        .get("instructions")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let server_info = result
+                        .get("_meta")
+                        .and_then(|m| m.get(META_SERVER_INFO))
+                        .filter(|v| v.is_object())
+                        .cloned();
+                    let discover_ttl_ms = parse_ttl_ms(result.get("ttlMs"));
+                    let discover_cache_scope = result
+                        .get("cacheScope")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    return Ok(NegotiatedSession {
+                        protocol_version: version.into(),
+                        stateless: true,
+                        capabilities,
+                        instructions,
+                        server_info,
+                        discover_ttl_ms,
+                        discover_cache_scope,
+                    });
+                }
+                // Non-modern or unparseable DiscoverResult -> fall back to legacy handshake.
+            }
+            Err(RequestError::Rpc {
+                code: Some(UNSUPPORTED_PROTOCOL_VERSION_CODE),
+                data,
+            }) => {
+                if let Some(supported) = parse_supported_versions(data.get("supported"))
+                    && highest_mutual_modern_version(&supported).is_none()
+                    && !has_handshake_version(&supported)
+                {
+                    bail!("Unsupported MCP version");
+                }
+                // Otherwise fall back to legacy handshake.
+            }
+            Err(RequestError::Rpc { .. }) | Err(RequestError::HttpClientError(_)) => {
+                // Any other JSON-RPC error or HTTP 4xx rejection -> fall back to legacy handshake.
+            }
+            Err(RequestError::Other(err)) => {
+                // Transport, TLS, timeout, or 5xx error is never an era verdict.
+                return Err(err);
+            }
+        }
+
+        // Legacy handshake fallback: clear any modern probe state before initialize.
+        self.set_negotiated(None, false);
+        let init = self
+            .request(
+                "initialize",
+                &json!({
+                    "protocolVersion": LEGACY_INITIALIZE_VERSION,
+                    "capabilities": {},
+                    "clientInfo": client_info_value()
+                }),
+            )
+            .await?;
+        let version = init["protocolVersion"]
+            .as_str()
+            .context("MCP protocol version missing")?;
+        ensure!(
+            HANDSHAKE_PROTOCOL_VERSIONS.contains(&version),
+            "Unsupported MCP version"
+        );
+        self.set_negotiated(Some(version.into()), false);
+        self.notify("notifications/initialized", json!({})).await?;
+        Ok(NegotiatedSession {
+            protocol_version: version.into(),
+            stateless: false,
+            capabilities: init
+                .get("capabilities")
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+            instructions: init
+                .get("instructions")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            server_info: init.get("serverInfo").filter(|v| v.is_object()).cloned(),
+            discover_ttl_ms: None,
+            discover_cache_scope: None,
+        })
+    }
+
     async fn notify(&mut self, method: &str, params: Value) -> Result<()> {
-        self.transport
+        let transport = self
+            .transport
             .as_mut()
-            .context("MCP connection quarantined; reload the session to reconnect")?
-            .exchange(json!({"jsonrpc":"2.0","method":method,"params":params}))
+            .context("MCP connection quarantined; reload the session to reconnect")?;
+        let wire_params = if transport.is_modern() {
+            stamp_modern_meta(
+                &params,
+                transport.protocol().unwrap_or(LATEST_MODERN_VERSION),
+            )
+        } else {
+            params
+        };
+        transport
+            .exchange(
+                json!({"jsonrpc": "2.0", "method": method, "params": wire_params}),
+                &[],
+            )
             .await?;
         Ok(())
     }
 
     async fn call(&mut self, tool: &Tool, args: Value, server_index: usize) -> Result<Value> {
-        let params = json!({"name": tool.name, "arguments": args});
+        let (method, params, extra_headers) = match &tool.kind {
+            ToolKind::Call { param_headers } => {
+                let extra = build_mcp_param_headers(param_headers, &args);
+                (
+                    "tools/call",
+                    json!({"name": tool.name, "arguments": args}),
+                    extra,
+                )
+            }
+            ToolKind::TasksGet | ToolKind::TasksCancel => {
+                let task_id = args["taskId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 8192)
+                    .context("MCP taskId must be a non-empty string (at most 8192 bytes)")?;
+                let method = if matches!(tool.kind, ToolKind::TasksGet) {
+                    "tasks/get"
+                } else {
+                    "tasks/cancel"
+                };
+                (method, json!({"taskId": task_id}), Vec::new())
+            }
+        };
+        let digest_input = if method == "tools/call" {
+            params.clone()
+        } else {
+            json!({"method": method, "params": params})
+        };
         if !self.interrupted_http.is_empty() {
             // This hint can only restrict dispatch. The engine already applied
             // its ordinary mode, endpoint trust and permission checks.
-            let key = crate::approval_policy::digest("interrupted-http-tool", &params);
+            let key = crate::approval_policy::digest("interrupted-http-tool", &digest_input);
             ensure!(
                 tool.readonly && !self.interrupted_http.iter().any(|(call, _)| call == &key),
                 "A prior MCP call has an unknown outcome; only a distinct read may proceed in this turn. This call was not sent"
             );
         }
         let id = self.next;
-        let result = self.request("tools/call", &params).await;
+        let result = self
+            .send_request(method, &params, &extra_headers, REQUEST_TIMEOUT)
+            .await
+            .map_err(RequestError::into_anyhow);
         if self.pending == Some(id)
             && let Some(transport @ Transport::Http { .. }) = &mut self.transport
         {
@@ -340,7 +945,7 @@ impl Connection {
             // reaches here and still requires the ordinary pending cleanup.
             self.pending = None;
             self.interrupted_http.push((
-                crate::approval_policy::digest("interrupted-http-tool", &params),
+                crate::approval_policy::digest("interrupted-http-tool", &digest_input),
                 CancellationReport {
                     server_index,
                     request_id: id,
@@ -357,33 +962,95 @@ impl Connection {
     }
 
     async fn request(&mut self, method: &str, params: &Value) -> Result<Value> {
-        ensure!(
-            self.pending.is_none(),
-            "Previous MCP request was interrupted; its outcome is unknown and it must not be replayed automatically"
-        );
-        let transport = self
-            .transport
-            .as_mut()
-            .context("MCP connection quarantined; reload the session to reconnect")?;
+        self.send_request(method, params, &[], REQUEST_TIMEOUT)
+            .await
+            .map_err(RequestError::into_anyhow)
+    }
+
+    async fn send_request(
+        &mut self,
+        method: &str,
+        params: &Value,
+        extra_headers: &[(String, String)],
+        timeout: Duration,
+    ) -> std::result::Result<Value, RequestError> {
+        if self.pending.is_some() {
+            return Err(RequestError::Other(anyhow!(
+                "Previous MCP request was interrupted; its outcome is unknown and it must not be replayed automatically"
+            )));
+        }
+        let transport = self.transport.as_mut().ok_or_else(|| {
+            RequestError::Other(anyhow!(
+                "MCP connection quarantined; reload the session to reconnect"
+            ))
+        })?;
+        let wire_params = if transport.is_modern() {
+            stamp_modern_meta(
+                params,
+                transport.protocol().unwrap_or(LATEST_MODERN_VERSION),
+            )
+        } else {
+            params.clone()
+        };
         let id = self.next;
         self.next += 1;
         // This state outlives the request future. Dropping a partially read
         // frame must not make the connection look idle and reusable.
         self.pending = Some(id);
-        let value = tokio::time::timeout(
-            Duration::from_secs(120),
-            transport.exchange(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})),
+        let outcome = tokio::time::timeout(
+            timeout,
+            transport.exchange(
+                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": wire_params}),
+                extra_headers,
+            ),
         )
         .await
-        .context("MCP operation timed out; outcome is unknown; do not automatically replay")?
-        .context("MCP operation interrupted; outcome is unknown; do not automatically replay")?;
-        ensure!(
-            value["id"] == id,
-            "MCP response ID mismatch; outcome is unknown"
-        );
-        self.pending = None;
-        ensure!(value.get("error").is_none(), "MCP rejected the operation");
-        Ok(value["result"].clone())
+        .map_err(|_| {
+            RequestError::Other(anyhow!(
+                "MCP operation timed out; outcome is unknown; do not automatically replay"
+            ))
+        })?
+        .map_err(|err| {
+            RequestError::Other(err.context(
+                "MCP operation interrupted; outcome is unknown; do not automatically replay",
+            ))
+        })?;
+
+        match outcome {
+            ExchangeResult::HttpClientError(status) => {
+                self.pending = None;
+                Err(RequestError::HttpClientError(status))
+            }
+            ExchangeResult::HttpClientErrorJsonRpc(value) => {
+                let id_ok = value["id"] == id || value.get("id").is_none_or(Value::is_null);
+                if !id_ok {
+                    return Err(RequestError::Other(anyhow!(
+                        "MCP response ID mismatch; outcome is unknown"
+                    )));
+                }
+                self.pending = None;
+                let err = &value["error"];
+                Err(RequestError::Rpc {
+                    code: err["code"].as_i64(),
+                    data: err["data"].clone(),
+                })
+            }
+            ExchangeResult::Message(value) => {
+                if value["id"] != id {
+                    return Err(RequestError::Other(anyhow!(
+                        "MCP response ID mismatch; outcome is unknown"
+                    )));
+                }
+                self.pending = None;
+                if let Some(err) = value.get("error") {
+                    return Err(RequestError::Rpc {
+                        code: err["code"].as_i64(),
+                        data: err["data"].clone(),
+                    });
+                }
+                Ok(value["result"].clone())
+            }
+        }
     }
 
     async fn cancel_pending(&mut self, server_index: usize) -> Option<CancellationReport> {
@@ -416,10 +1083,61 @@ impl Connection {
 }
 
 impl Transport {
+    fn is_modern(&self) -> bool {
+        match self {
+            Self::Http { modern, .. } | Self::Stdio { modern, .. } => *modern,
+        }
+    }
+
+    fn protocol(&self) -> Option<&str> {
+        match self {
+            Self::Http { protocol, .. } | Self::Stdio { protocol, .. } => protocol.as_deref(),
+        }
+    }
+
+    fn set_negotiated(&mut self, version: Option<String>, is_modern: bool) {
+        match self {
+            Self::Http {
+                protocol,
+                modern,
+                session,
+                ..
+            } => {
+                *protocol = version;
+                *modern = is_modern;
+                if is_modern {
+                    *session = None;
+                }
+            }
+            Self::Stdio {
+                protocol, modern, ..
+            } => {
+                *protocol = version;
+                *modern = is_modern;
+            }
+        }
+    }
+
     async fn notify_cancelled(&mut self, request_id: u64) -> bool {
-        let notification = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":request_id,"reason":"Client stopped waiting; the operation outcome remains uncertain"}});
+        // The 2026-07-28 HTTP wire defines no client-to-server notifications;
+        // dropping/aborting the HTTP stream is the cancellation signal.
+        if matches!(self, Self::Http { modern: true, .. }) {
+            return false;
+        }
+        let mut params = json!({
+            "requestId": request_id,
+            "reason": "Client stopped waiting; the operation outcome remains uncertain"
+        });
+        if self.is_modern() {
+            params = stamp_modern_meta(&params, self.protocol().unwrap_or(LATEST_MODERN_VERSION));
+        }
+        let notification = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": params
+        });
         matches!(
-            tokio::time::timeout(CANCEL_TIMEOUT, self.exchange(notification)).await,
+            tokio::time::timeout(CANCEL_TIMEOUT, self.exchange(notification, &[])).await,
             Ok(Ok(_))
         )
     }
@@ -458,7 +1176,16 @@ impl Transport {
                         h["name"].as_str().context("Header name")?.as_bytes(),
                     )?;
                     ensure!(
-                        !matches!(k.as_str(), "host" | "content-length" | "transfer-encoding"),
+                        !matches!(
+                            k.as_str(),
+                            "host"
+                                | "content-length"
+                                | "transfer-encoding"
+                                | "mcp-protocol-version"
+                                | "mcp-session-id"
+                                | "mcp-method"
+                                | "mcp-name"
+                        ) && !k.as_str().starts_with("mcp-param-"),
                         "Reserved MCP header"
                     );
                     headers.insert(
@@ -498,7 +1225,8 @@ impl Transport {
                 url: url.into(),
                 headers,
                 session: None,
-                protocol: "2025-06-18".into(),
+                protocol: None,
+                modern: false,
                 approval_binding,
             })
         } else {
@@ -539,13 +1267,19 @@ impl Transport {
                 input: child.stdin.take().unwrap(),
                 output: BufReader::new(child.stdout.take().unwrap()),
                 child: Box::new(child),
+                protocol: None,
+                modern: false,
                 approval_binding,
                 #[cfg(unix)]
                 pid,
             })
         }
     }
-    async fn exchange(&mut self, msg: Value) -> Result<Value> {
+    async fn exchange(
+        &mut self,
+        msg: Value,
+        extra_headers: &[(String, String)],
+    ) -> Result<ExchangeResult> {
         let id = msg.get("id").cloned();
         match self {
             Self::Http {
@@ -554,38 +1288,112 @@ impl Transport {
                 headers,
                 session,
                 protocol,
+                modern,
                 ..
             } => {
-                let mut request = client
-                    .post(url.as_str())
-                    .headers(headers.clone())
-                    .header("Accept", "application/json, text/event-stream")
-                    .header("MCP-Protocol-Version", protocol.as_str())
-                    .json(&msg);
-                if let Some(sid) = session.as_ref() {
-                    request = request.header("Mcp-Session-Id", sid);
-                }
-                let response = request.send().await.context("MCP endpoint unreachable")?;
-                ensure!(
-                    response.status().is_success(),
-                    "MCP request failed (HTTP {})",
-                    response.status().as_u16()
+                let mut req_headers = headers.clone();
+                req_headers.insert(
+                    reqwest::header::ACCEPT,
+                    reqwest::header::HeaderValue::from_static(
+                        "application/json, text/event-stream",
+                    ),
                 );
-                // Only the initialize response can establish the session. Its
+                if let Some(proto) = protocol.as_deref() {
+                    req_headers.insert(
+                        reqwest::header::HeaderName::from_static("mcp-protocol-version"),
+                        reqwest::header::HeaderValue::from_str(proto)?,
+                    );
+                }
+                if *modern {
+                    if let Some(method) = msg["method"].as_str() {
+                        req_headers.insert(
+                            reqwest::header::HeaderName::from_static("mcp-method"),
+                            reqwest::header::HeaderValue::from_str(method)?,
+                        );
+                        if let Some(name_value) = name_bearing_header_value(method, &msg["params"])
+                        {
+                            let encoded = encode_header_value(name_value);
+                            req_headers.insert(
+                                reqwest::header::HeaderName::from_static("mcp-name"),
+                                reqwest::header::HeaderValue::from_str(&encoded)?,
+                            );
+                        }
+                    }
+                    for (k, v) in extra_headers {
+                        req_headers.insert(
+                            reqwest::header::HeaderName::from_bytes(k.as_bytes())?,
+                            reqwest::header::HeaderValue::from_str(v)?,
+                        );
+                    }
+                } else if let Some(sid) = session.as_ref() {
+                    req_headers.insert(
+                        reqwest::header::HeaderName::from_static("mcp-session-id"),
+                        reqwest::header::HeaderValue::from_str(sid)?,
+                    );
+                }
+                let response = client
+                    .post(url.as_str())
+                    .headers(req_headers)
+                    .json(&msg)
+                    .send()
+                    .await
+                    .context("MCP endpoint unreachable")?;
+                let status = response.status();
+                if !status.is_success() {
+                    if status.is_client_error() && id.is_some() {
+                        let is_json = response
+                            .headers()
+                            .get("content-type")
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|v| {
+                                v.to_ascii_lowercase().starts_with("application/json")
+                            });
+                        if is_json {
+                            let mut stream = response.bytes_stream();
+                            let mut buf = Vec::new();
+                            let mut ok = true;
+                            while let Some(chunk) = stream.next().await {
+                                match chunk {
+                                    Ok(bytes) if buf.len() + bytes.len() <= 4 * 1024 * 1024 => {
+                                        buf.extend_from_slice(&bytes);
+                                    }
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok
+                                && let Ok(v) = serde_json::from_slice::<Value>(&buf)
+                                && v.get("error").is_some()
+                            {
+                                return Ok(ExchangeResult::HttpClientErrorJsonRpc(v));
+                            }
+                        }
+                        return Ok(ExchangeResult::HttpClientError(status.as_u16()));
+                    }
+                    bail!("MCP request failed (HTTP {})", status.as_u16());
+                }
+                // Only the legacy initialize response can establish the session. Its
                 // connection is discarded if the InitializeResult is invalid.
-                if msg["method"] == "initialize"
+                if !*modern
+                    && msg["method"] == "initialize"
                     && let Some(s) = response.headers().get("Mcp-Session-Id")
                 {
                     *session = Some(s.to_str()?.to_owned());
                 }
                 if id.is_none() {
-                    return Ok(Value::Null);
+                    return Ok(ExchangeResult::Message(Value::Null));
                 }
+                ensure!(
+                    status != reqwest::StatusCode::ACCEPTED,
+                    "MCP server answered a request with 202 Accepted"
+                );
                 let sse = response
                     .headers()
                     .get("content-type")
                     .and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| v.starts_with("text/event-stream"));
+                    .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/event-stream"));
                 let mut stream = response.bytes_stream();
                 let mut buf = Vec::new();
                 let mut total = 0usize;
@@ -599,9 +1407,13 @@ impl Transport {
                             let line = buf.drain(..=end).collect::<Vec<_>>();
                             let line = std::str::from_utf8(&line)?.trim();
                             if let Some(data) = line.strip_prefix("data:") {
-                                let v: Value = serde_json::from_str(data.trim())?;
+                                let payload = data.trim();
+                                if payload.is_empty() {
+                                    continue;
+                                }
+                                let v: Value = serde_json::from_str(payload)?;
                                 if v.get("id") == id.as_ref() && v.get("method").is_none() {
-                                    return Ok(v);
+                                    return Ok(ExchangeResult::Message(v));
                                 }
                                 ensure!(
                                     v.get("method").is_none() || v.get("id").is_none(),
@@ -612,24 +1424,39 @@ impl Transport {
                     }
                 }
                 ensure!(!sse, "MCP stream ended without response");
-                Ok(serde_json::from_slice(&buf)?)
+                Ok(ExchangeResult::Message(serde_json::from_slice(&buf)?))
             }
             Self::Stdio { input, output, .. } => {
                 input.write_all(format!("{msg}\n").as_bytes()).await?;
                 input.flush().await?;
                 if id.is_none() {
-                    return Ok(Value::Null);
+                    return Ok(ExchangeResult::Message(Value::Null));
                 }
                 while let Some(v) = read_mcp_frame(output).await? {
                     if v.get("method").is_some() {
                         if let Some(callback) = v.get("id") {
-                            input.write_all(format!("{}\n",json!({"jsonrpc":"2.0","id":callback,"error":{"code":-32601,"message":"MCP client capability not offered"}})).as_bytes()).await?;
+                            input
+                                .write_all(
+                                    format!(
+                                        "{}\n",
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": callback,
+                                            "error": {
+                                                "code": -32601,
+                                                "message": "MCP client capability not offered"
+                                            }
+                                        })
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await?;
                             input.flush().await?;
                         }
                         continue;
                     }
                     if v.get("id") == id.as_ref() {
-                        return Ok(v);
+                        return Ok(ExchangeResult::Message(v));
                     }
                 }
                 bail!("MCP process closed its output")
@@ -766,5 +1593,200 @@ mod approval_binding_tests {
             .env("TOKEN", "private-token")
             .current_dir("different");
         assert_ne!(Some(first), stdio_approval_binding(&equivalent));
+    }
+}
+
+#[cfg(test)]
+mod protocol_2026_07_28_tests {
+    use super::*;
+
+    #[test]
+    fn encode_header_value_matches_mcp_2026_07_28_wire_codec() {
+        assert_eq!(encode_header_value("search"), "search");
+        assert_eq!(encode_header_value("my tool/v1"), "my tool/v1");
+        assert_eq!(encode_header_value(""), "");
+        assert_eq!(
+            encode_header_value(" leading"),
+            format!("=?base64?{}?=", STANDARD.encode(" leading"))
+        );
+        assert_eq!(
+            encode_header_value("trailing "),
+            format!("=?base64?{}?=", STANDARD.encode("trailing "))
+        );
+        assert_eq!(
+            encode_header_value("caf\u{00e9}"),
+            format!("=?base64?{}?=", STANDARD.encode("caf\u{00e9}"))
+        );
+        assert_eq!(
+            encode_header_value("line1\nline2"),
+            format!("=?base64?{}?=", STANDARD.encode("line1\nline2"))
+        );
+        // Literal sentinel values must be wrapped so the receiver recovers them verbatim.
+        assert_eq!(
+            encode_header_value("=?base64?YWJj?="),
+            format!("=?base64?{}?=", STANDARD.encode("=?base64?YWJj?="))
+        );
+        assert_eq!(
+            encode_header_value("=?base64??="),
+            format!("=?base64?{}?=", STANDARD.encode("=?base64??="))
+        );
+    }
+
+    #[test]
+    fn x_mcp_header_extraction_enforces_schema_rules_and_builds_param_headers() {
+        let valid = json!({
+            "type": "object",
+            "properties": {
+                "tenant": { "type": "string", "x-mcp-header": "Tenant-Id" },
+                "limit": { "type": "integer", "x-mcp-header": "Page-Limit" },
+                "dryRun": { "type": "boolean", "x-mcp-header": "Dry-Run" },
+                "nested": {
+                    "type": "object",
+                    "properties": {
+                        "region": { "type": "string", "x-mcp-header": "Region" }
+                    }
+                },
+                "ignoredDefault": {
+                    "type": "string",
+                    "default": { "x-mcp-header": "not-an-annotation" }
+                }
+            }
+        });
+        let map = extract_x_mcp_headers(&valid).unwrap();
+        assert_eq!(
+            map,
+            vec![
+                (vec!["dryRun".into()], "Dry-Run".into()),
+                (vec!["limit".into()], "Page-Limit".into()),
+                (vec!["nested".into(), "region".into()], "Region".into()),
+                (vec!["tenant".into()], "Tenant-Id".into()),
+            ]
+        );
+        let built = build_mcp_param_headers(
+            &map,
+            &json!({
+                "tenant": "acme corp",
+                "limit": 25,
+                "dryRun": true,
+                "nested": { "region": "eu-\u{00fc}" }
+            }),
+        );
+        assert_eq!(
+            built,
+            vec![
+                ("Mcp-Param-Dry-Run".into(), "true".into()),
+                ("Mcp-Param-Page-Limit".into(), "25".into()),
+                (
+                    "Mcp-Param-Region".into(),
+                    format!("=?base64?{}?=", STANDARD.encode("eu-\u{00fc}"))
+                ),
+                ("Mcp-Param-Tenant-Id".into(), "acme corp".into()),
+            ]
+        );
+        // Absent or null arguments must omit their headers.
+        let sparse = build_mcp_param_headers(&map, &json!({ "tenant": null, "dryRun": false }));
+        assert_eq!(sparse, vec![("Mcp-Param-Dry-Run".into(), "false".into())]);
+
+        // Invalid x-mcp-header schemas must be rejected.
+        for invalid in [
+            json!({ "type": "object", "x-mcp-header": "Root" }),
+            json!({ "type": "object", "properties": { "a": { "type": "number", "x-mcp-header": "Float" } } }),
+            json!({ "type": "object", "properties": { "a": { "type": "object", "x-mcp-header": "Obj" } } }),
+            json!({ "type": "object", "properties": { "a": { "type": "string", "x-mcp-header": "Bad Name" } } }),
+            json!({ "type": "object", "properties": { "a": { "type": "string", "x-mcp-header": "" } } }),
+            json!({ "type": "object", "properties": { "a": { "type": "string", "x-mcp-header": 123 } } }),
+            json!({
+                "type": "object",
+                "properties": {
+                    "a": { "type": "string", "x-mcp-header": "Dup" },
+                    "b": { "type": "string", "x-mcp-header": "dup" }
+                }
+            }),
+            json!({
+                "type": "object",
+                "allOf": [{ "properties": { "a": { "type": "string", "x-mcp-header": "Hidden" } } }]
+            }),
+        ] {
+            assert!(
+                extract_x_mcp_headers(&invalid).is_err(),
+                "expected invalid schema to fail: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn name_bearing_methods_and_meta_stamping_follow_2026_07_28() {
+        assert_eq!(
+            name_bearing_header_value("tools/call", &json!({"name": "search"})),
+            Some("search")
+        );
+        assert_eq!(
+            name_bearing_header_value("prompts/get", &json!({"name": "brief"})),
+            Some("brief")
+        );
+        assert_eq!(
+            name_bearing_header_value("resources/read", &json!({"uri": "file:///a"})),
+            Some("file:///a")
+        );
+        for method in ["tasks/get", "tasks/update", "tasks/cancel"] {
+            assert_eq!(
+                name_bearing_header_value(method, &json!({"taskId": "task-42"})),
+                Some("task-42")
+            );
+        }
+        for method in ["events/poll", "events/stream"] {
+            assert_eq!(
+                name_bearing_header_value(method, &json!({"name": "inbox"})),
+                Some("inbox")
+            );
+        }
+        assert_eq!(
+            name_bearing_header_value("server/discover", &json!({})),
+            None
+        );
+        assert_eq!(name_bearing_header_value("tools/list", &json!({})), None);
+
+        let stamped = stamp_modern_meta(
+            &json!({"name": "search", "_meta": {"custom": 1}}),
+            LATEST_MODERN_VERSION,
+        );
+        assert_eq!(stamped["name"], "search");
+        assert_eq!(stamped["_meta"]["custom"], 1);
+        assert_eq!(stamped["_meta"][META_PROTOCOL_VERSION], "2026-07-28");
+        assert_eq!(stamped["_meta"][META_CLIENT_INFO]["name"], "agent-runtime");
+        assert_eq!(
+            stamped["_meta"][META_CLIENT_CAPABILITIES]["extensions"][EXT_TASKS],
+            json!({})
+        );
+
+        assert_eq!(parse_ttl_ms(Some(&json!(60_000))), Some(60_000));
+        assert_eq!(parse_ttl_ms(Some(&json!(-50))), Some(0));
+        assert_eq!(parse_ttl_ms(Some(&json!(-1.5))), Some(0));
+        assert_eq!(parse_ttl_ms(Some(&json!(true))), None);
+    }
+
+    #[tokio::test]
+    async fn reserved_mcp_routing_headers_are_rejected_in_server_config() {
+        for name in [
+            "MCP-Protocol-Version",
+            "Mcp-Session-Id",
+            "Mcp-Method",
+            "Mcp-Name",
+            "Mcp-Param-Tenant",
+        ] {
+            let err = Tools::connect(&[json!({
+                "type": "http",
+                "name": "reserved-header-test",
+                "url": "http://127.0.0.1:1/mcp",
+                "headers": [{"name": name, "value": "spoofed"}]
+            })])
+            .await
+            .err()
+            .expect("reserved header should fail");
+            assert!(
+                format!("{err:#}").contains("Reserved MCP header"),
+                "unexpected error for {name}: {err:#}"
+            );
+        }
     }
 }
