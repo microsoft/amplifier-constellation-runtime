@@ -51,6 +51,9 @@ class Handler(ResponsesWebSocketMixin, BaseHTTPRequestHandler):
                 self.send_response(202)
                 self.end_headers()
                 return
+            if method == 'server/discover':
+                return self.reply({'jsonrpc': '2.0', 'id': body['id'],
+                                   'error': {'code': -32601, 'message': 'Method not found'}})
             if method == 'initialize':
                 result = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}},
                           'serverInfo': {'name': 'capacity-fixture', 'version': '1'}}

@@ -204,7 +204,16 @@ impl Provider {
                         p.model.strip_prefix("models/").unwrap_or(&p.model)
                     ));
                 url.query_pairs_mut().append_pair("alt", "sse");
-                let ts:Vec<_>=tools.iter().map(|t|json!({"name":t["name"],"description":t["description"],"parametersJsonSchema":t["parameters"]})).collect();
+                let ts: Vec<_> = tools
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "name": t["name"],
+                            "description": t["description"],
+                            "parametersJsonSchema": normalize_gemini_schema(&t["parameters"])
+                        })
+                    })
+                    .collect();
                 let mut b = json!({"systemInstruction":{"parts":[{"text":instructions}]},"contents":history::messages(p.kind,items)?,"tools":[{"functionDeclarations":ts}],"generationConfig":{"maxOutputTokens":max}});
                 if let Some(e) = &p.reasoning_effort {
                     b["generationConfig"]["thinkingConfig"] =
@@ -626,6 +635,73 @@ impl Provider {
     }
 }
 
+/// Gemini's `parametersJsonSchema` validator rejects `required` keys not listed in
+/// the same node's `properties` (common in JSON Schema 2020-12 `anyOf`/`oneOf`
+/// discriminated unions). Push those keys down into branches that define them.
+fn normalize_gemini_schema(node: &Value) -> Value {
+    match node {
+        Value::Array(items) => Value::Array(items.iter().map(normalize_gemini_schema).collect()),
+        Value::Object(map) => {
+            let mut out: serde_json::Map<String, Value> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), normalize_gemini_schema(v)))
+                .collect();
+            let missing: Vec<String> = match out.get("required").and_then(Value::as_array) {
+                Some(req) => {
+                    let props = out.get("properties").and_then(Value::as_object);
+                    req.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|k| !props.is_some_and(|p| p.contains_key(*k)))
+                        .map(str::to_owned)
+                        .collect()
+                }
+                None => Vec::new(),
+            };
+            if !missing.is_empty() {
+                if let Some(req) = out.get_mut("required").and_then(Value::as_array_mut) {
+                    req.retain(|v| v.as_str().is_none_or(|k| !missing.iter().any(|m| m == k)));
+                    if req.is_empty() {
+                        out.remove("required");
+                    }
+                }
+                for branch_key in ["anyOf", "oneOf"] {
+                    if let Some(branches) = out.get_mut(branch_key).and_then(Value::as_array_mut) {
+                        for branch in branches {
+                            if let Some(branch_obj) = branch.as_object_mut() {
+                                let add: Vec<String> = branch_obj
+                                    .get("properties")
+                                    .and_then(Value::as_object)
+                                    .map(|props| {
+                                        missing
+                                            .iter()
+                                            .filter(|m| props.contains_key(m.as_str()))
+                                            .cloned()
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if !add.is_empty() {
+                                    let req = branch_obj
+                                        .entry("required")
+                                        .or_insert_with(|| Value::Array(Vec::new()));
+                                    if let Some(arr) = req.as_array_mut() {
+                                        for m in add {
+                                            if !arr.iter().any(|v| v.as_str() == Some(m.as_str())) {
+                                                arr.push(Value::String(m));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,5 +773,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gemini_schema_pushes_parent_required_into_anyof_branches() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "capabilities": {
+                    "type": ["array", "null"],
+                    "items": {
+                        "type": ["object", "null"],
+                        "required": ["name"],
+                        "anyOf": [
+                            {"properties": {"name": {"const": "People"}}},
+                            {"properties": {"name": {"const": "Email"}, "folders": {"type": "array"}}}
+                        ]
+                    }
+                }
+            },
+            "required": ["capabilities"]
+        });
+        let normalized = normalize_gemini_schema(&schema);
+        let items = &normalized["properties"]["capabilities"]["items"];
+        assert!(items.get("required").is_none());
+        assert_eq!(items["anyOf"][0]["required"], json!(["name"]));
+        assert_eq!(items["anyOf"][1]["required"], json!(["name"]));
+        assert_eq!(normalized["required"], json!(["capabilities"]));
     }
 }

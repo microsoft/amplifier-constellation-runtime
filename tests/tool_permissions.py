@@ -441,7 +441,8 @@ class ToolPermissions(unittest.TestCase):
         second, result = self.prompt(client, [self.step("mcp_0_observe", {"page": 2})], approve=True)
         self.assertEqual(result["result"]["stopReason"], "end_turn")
         sid = "permission-fixture"
-        self.assertEqual(self.server.mcp_traffic, [("initialize", None), ("notifications/initialized", sid),
+        self.assertEqual(self.server.mcp_traffic, [("server/discover", None), ("initialize", None),
+                         ("notifications/initialized", sid),
                          ("tools/list", sid), ("tools/call", sid), ("notifications/cancelled", sid),
                          ("tools/call", sid), ("tools/call", sid)])
         self.assertEqual(self.server.recorded_values, ["retained"])

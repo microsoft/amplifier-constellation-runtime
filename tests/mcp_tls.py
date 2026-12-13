@@ -32,6 +32,15 @@ class McpHandler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
+        if method == 'server/discover':
+            encoded = json.dumps({'jsonrpc': '2.0', 'id': message['id'],
+                                  'error': {'code': -32601, 'message': 'Method not found'}}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+            return
         if method == 'initialize':
             result = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}},
                       'serverInfo': {'name': 'private-ca-fixture', 'version': '1'}}
