@@ -11,6 +11,149 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NormalizedUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+}
+
+impl NormalizedUsage {
+    pub(crate) fn from_provider(raw: &Value) -> Self {
+        let provider = &raw["provider_usage"];
+        let input_tokens = raw["input_tokens"]
+            .as_u64()
+            .or_else(|| raw["inputTokens"].as_u64())
+            .or_else(|| raw["prompt_tokens"].as_u64())
+            .or_else(|| raw["promptTokenCount"].as_u64())
+            .or_else(|| raw["prompt_eval_count"].as_u64())
+            .or_else(|| provider["input_tokens"].as_u64())
+            .or_else(|| provider["prompt_tokens"].as_u64())
+            .or_else(|| provider["promptTokenCount"].as_u64())
+            .or_else(|| provider["prompt_eval_count"].as_u64());
+        let output_tokens = raw["output_tokens"]
+            .as_u64()
+            .or_else(|| raw["outputTokens"].as_u64())
+            .or_else(|| raw["completion_tokens"].as_u64())
+            .or_else(|| raw["candidatesTokenCount"].as_u64())
+            .or_else(|| raw["eval_count"].as_u64())
+            .or_else(|| provider["output_tokens"].as_u64())
+            .or_else(|| provider["completion_tokens"].as_u64())
+            .or_else(|| provider["candidatesTokenCount"].as_u64())
+            .or_else(|| provider["eval_count"].as_u64());
+        let cache_read_tokens = raw["cache_read_tokens"]
+            .as_u64()
+            .or_else(|| raw["cacheReadTokens"].as_u64())
+            .or_else(|| raw["input_tokens_details"]["cached_tokens"].as_u64())
+            .or_else(|| raw["prompt_tokens_details"]["cached_tokens"].as_u64())
+            .or_else(|| raw["cache_read_input_tokens"].as_u64())
+            .or_else(|| raw["cachedContentTokenCount"].as_u64())
+            .or_else(|| provider["cache_read_input_tokens"].as_u64())
+            .or_else(|| provider["cachedContentTokenCount"].as_u64())
+            .or_else(|| provider["prompt_tokens_details"]["cached_tokens"].as_u64())
+            .or_else(|| provider["input_tokens_details"]["cached_tokens"].as_u64());
+        let cache_write_tokens = raw["cache_write_tokens"]
+            .as_u64()
+            .or_else(|| raw["cacheWriteTokens"].as_u64())
+            .or_else(|| raw["cache_creation_input_tokens"].as_u64())
+            .or_else(|| provider["cache_creation_input_tokens"].as_u64());
+        let reasoning_tokens = raw["reasoning_tokens"]
+            .as_u64()
+            .or_else(|| raw["reasoningTokens"].as_u64())
+            .or_else(|| raw["output_tokens_details"]["reasoning_tokens"].as_u64())
+            .or_else(|| raw["completion_tokens_details"]["reasoning_tokens"].as_u64())
+            .or_else(|| raw["thoughtsTokenCount"].as_u64())
+            .or_else(|| provider["thoughtsTokenCount"].as_u64())
+            .or_else(|| provider["completion_tokens_details"]["reasoning_tokens"].as_u64())
+            .or_else(|| provider["output_tokens_details"]["reasoning_tokens"].as_u64());
+        let explicit_total = raw["total_tokens"]
+            .as_u64()
+            .or_else(|| raw["totalTokens"].as_u64())
+            .or_else(|| raw["totalTokenCount"].as_u64())
+            .or_else(|| provider["total_tokens"].as_u64())
+            .or_else(|| provider["totalTokenCount"].as_u64());
+        let total_tokens = explicit_total.or_else(|| {
+            if input_tokens.is_none()
+                && output_tokens.is_none()
+                && cache_read_tokens.is_none()
+                && cache_write_tokens.is_none()
+                && reasoning_tokens.is_none()
+            {
+                return None;
+            }
+            // Anthropic reports cache read/creation tokens separately from input_tokens.
+            let is_anthropic_split = raw.get("cache_read_input_tokens").is_some()
+                || raw.get("cache_creation_input_tokens").is_some()
+                || provider.get("cache_read_input_tokens").is_some()
+                || provider.get("cache_creation_input_tokens").is_some();
+            let mut sum = input_tokens
+                .unwrap_or(0)
+                .saturating_add(output_tokens.unwrap_or(0));
+            if is_anthropic_split {
+                sum = sum
+                    .saturating_add(cache_read_tokens.unwrap_or(0))
+                    .saturating_add(cache_write_tokens.unwrap_or(0));
+            }
+            Some(sum)
+        });
+        Self {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            reasoning_tokens,
+            total_tokens,
+        }
+    }
+
+    pub(crate) fn add(&mut self, other: &Self) {
+        fn sum(dst: &mut Option<u64>, src: Option<u64>) {
+            if let Some(v) = src {
+                *dst = Some(dst.unwrap_or(0).saturating_add(v));
+            }
+        }
+        sum(&mut self.input_tokens, other.input_tokens);
+        sum(&mut self.output_tokens, other.output_tokens);
+        sum(&mut self.cache_read_tokens, other.cache_read_tokens);
+        sum(&mut self.cache_write_tokens, other.cache_write_tokens);
+        sum(&mut self.reasoning_tokens, other.reasoning_tokens);
+        sum(&mut self.total_tokens, other.total_tokens);
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        if let Some(v) = self.input_tokens {
+            map.insert("inputTokens".into(), json!(v));
+        }
+        if let Some(v) = self.output_tokens {
+            map.insert("outputTokens".into(), json!(v));
+        }
+        if let Some(v) = self.cache_read_tokens {
+            map.insert("cacheReadTokens".into(), json!(v));
+        }
+        if let Some(v) = self.cache_write_tokens {
+            map.insert("cacheWriteTokens".into(), json!(v));
+        }
+        if let Some(v) = self.reasoning_tokens {
+            map.insert("reasoningTokens".into(), json!(v));
+        }
+        if let Some(v) = self.total_tokens {
+            map.insert("totalTokens".into(), json!(v));
+        }
+        Value::Object(map)
+    }
+}
+
+#[derive(Default)]
+struct TurnStats {
+    model_calls: usize,
+    tool_calls: usize,
+    usage: NormalizedUsage,
+}
+
 pub struct Turn<'a> {
     pub config: &'a Config,
     pub store: &'a Store,
@@ -163,11 +306,12 @@ impl Turn<'_> {
                 tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
             }
         };
+        let mut stats = TurnStats::default();
         let mut result = tokio::select! {
             biased;
             _=token.cancelled()=>Ok("cancelled"),
             _=deadline=>{token.cancel();Ok("turn_deadline")},
-            r=self.execute(&turn, active_turn_start)=>r,
+            r=self.execute(&turn, active_turn_start, &mut stats)=>r,
         };
         let capacity_stop = matches!(result, Ok("active_turn_context_capacity"));
         for report in self.mcp.cancel_pending().await {
@@ -210,10 +354,32 @@ impl Turn<'_> {
         Ok(
             // ACP has a shared request-limit stop reason; the exact cause is
             // carried separately rather than introducing an invalid ACP enum.
-            json!({"stopReason":match result? {"turn_deadline"|"tool_call_budget"|"active_turn_context_capacity"=>"max_turn_requests",other=>other},"_meta":{"io.github.bkrabach.agent-runtime":{"turnId":turn,"state":state,"stopCause":reason,"elapsedMs":started.elapsed().as_millis(),"inputReceipts":self.inbox.summary()?}}}),
+            json!({
+                "stopReason": match result? {
+                    "turn_deadline" | "tool_call_budget" | "active_turn_context_capacity" => "max_turn_requests",
+                    other => other,
+                },
+                "_meta": {
+                    "io.github.bkrabach.agent-runtime": {
+                        "turnId": turn,
+                        "state": state,
+                        "stopCause": reason,
+                        "elapsedMs": started.elapsed().as_millis(),
+                        "inputReceipts": self.inbox.summary()?,
+                        "modelCalls": stats.model_calls,
+                        "toolCalls": stats.tool_calls,
+                        "usage": stats.usage.to_json(),
+                    }
+                }
+            }),
         )
     }
-    async fn execute(&mut self, turn: &str, active_turn_start: usize) -> Result<&'static str> {
+    async fn execute(
+        &mut self,
+        turn: &str,
+        active_turn_start: usize,
+        stats: &mut TurnStats,
+    ) -> Result<&'static str> {
         let mut provider = Provider::new(self.config)?;
         if !self.mcp.unavailable.is_empty() {
             self.store.event(
@@ -292,14 +458,18 @@ impl Turn<'_> {
             self.config.name,
             self.session.mode.id(),
         );
-        let mut tool_count = 0;
         // A recorded failed tool status may hide a transport or execution error.
         // Do not turn that uncertainty into a resumable local-capacity result.
         let mut tool_results_known = true;
         let mut used_calls = HashSet::new();
         let mut provider_continuation_only = false;
         let mut continuation_start = self.session.items.len();
-        for call_index in 0..self.config.limits.max_model_calls {
+        for call_index in 0usize.. {
+            if self.config.limits.max_model_calls > 0
+                && call_index >= self.config.limits.max_model_calls
+            {
+                return Ok("max_turn_requests");
+            }
             if self.config.provider.kind != crate::config::ProviderKind::Openai
                 && !provider_continuation_only
             {
@@ -318,7 +488,7 @@ impl Turn<'_> {
                 Some("compaction_disabled")
             } else if call_index == 0 {
                 Some("initial_request")
-            } else if tool_count == 0 {
+            } else if stats.tool_calls == 0 {
                 Some("no_tool_iteration")
             } else if !tool_results_known {
                 Some("tool_outcome_uncertain")
@@ -347,7 +517,7 @@ impl Turn<'_> {
                                 &mut provider,
                                 capacity,
                                 "active_continuation",
-                                (call_index, tool_count),
+                                (call_index, stats.tool_calls),
                                 capacity_blocker,
                             )
                             .await?
@@ -371,7 +541,7 @@ impl Turn<'_> {
                         &mut provider,
                         &capacity,
                         "pending_inputs",
-                        (call_index, tool_count),
+                        (call_index, stats.tool_calls),
                         capacity_blocker,
                     )
                     .await?
@@ -399,13 +569,47 @@ impl Turn<'_> {
                     "context.compacted",
                     checkpoint.clone(),
                 )?;
+                let id = format!("local-{}", crate::store::id());
+                let summary = format!(
+                    "Compacted {} earlier items from {} bytes to {} bytes (full history preserved).",
+                    checkpoint["prefix_items"].as_u64().unwrap_or(0),
+                    checkpoint["original_context_bytes"].as_u64().unwrap_or(0),
+                    checkpoint["model_context_bytes"].as_u64().unwrap_or(0),
+                );
+                self.peer
+                    .compaction_with_summary(&self.session.id, &id, "completed", Some(&summary))
+                    .await?;
             }
+            let call_num = call_index + 1;
+            let llm_call_id = format!("{turn}:llm:{call_num}");
+            let context_size = self.config.context.compact_threshold_tokens as u64;
             self.store.event(
                 &self.session.id,
                 Some(turn),
                 "model.started",
-                json!({"index":call_index+1,"history_items":self.session.items.len(),"history_bytes":serde_json::to_vec(&self.session.items)?.len(),"model_items":view.items.len(),"model_context_bytes":serde_json::to_vec(&view.items)?.len(),"counted_model_context_bytes":crate::media::context_bytes(&view.items)?,"instructions_bytes":instructions.len(),"tool_definitions_bytes":serde_json::to_vec(&definitions)?.len(),"tool_definitions":definitions.len(),"context_limit_bytes":self.config.limits.max_context_bytes}),
+                json!({"index":call_num,"history_items":self.session.items.len(),"history_bytes":serde_json::to_vec(&self.session.items)?.len(),"model_items":view.items.len(),"model_context_bytes":serde_json::to_vec(&view.items)?.len(),"counted_model_context_bytes":crate::media::context_bytes(&view.items)?,"instructions_bytes":instructions.len(),"tool_definitions_bytes":serde_json::to_vec(&definitions)?.len(),"tool_definitions":definitions.len(),"context_limit_bytes":self.config.limits.max_context_bytes}),
             )?;
+            self.peer
+                .update(
+                    &self.session.id,
+                    json!({
+                        "sessionUpdate": "usage_update",
+                        "used": provider.context_tokens(),
+                        "size": context_size,
+                        "_meta": {
+                            "io.github.bkrabach.agent-runtime": {
+                                "kind": "llm",
+                                "turnId": turn,
+                                "callId": llm_call_id,
+                                "index": call_num,
+                                "phase": "running",
+                                "provider": self.config.provider.kind.id(),
+                                "model": self.config.provider.model,
+                            }
+                        }
+                    }),
+                )
+                .await?;
             let model_started = std::time::Instant::now();
             provider.continuation_items = self.session.items[continuation_start..].to_vec();
             let response = provider
@@ -418,12 +622,47 @@ impl Turn<'_> {
                     self.inbox.clone(),
                 )
                 .await?;
+            let model_elapsed_ms = model_started.elapsed().as_millis();
             self.store.event(
                 &self.session.id,
                 Some(turn),
                 "model.finished",
-                json!({"index":call_index+1,"usage":response["usage"],"status":response["status"],"elapsed_ms":model_started.elapsed().as_millis()}),
+                json!({"index":call_num,"usage":response["usage"],"status":response["status"],"elapsed_ms":model_elapsed_ms}),
             )?;
+            let call_usage = NormalizedUsage::from_provider(&response["usage"]);
+            stats.model_calls += 1;
+            stats.usage.add(&call_usage);
+            let used_tokens = {
+                let observed = provider.context_tokens();
+                if observed > 0 {
+                    observed
+                } else {
+                    call_usage.total_tokens.unwrap_or(0)
+                }
+            };
+            self.peer
+                .update(
+                    &self.session.id,
+                    json!({
+                        "sessionUpdate": "usage_update",
+                        "used": used_tokens,
+                        "size": context_size,
+                        "_meta": {
+                            "io.github.bkrabach.agent-runtime": {
+                                "kind": "llm",
+                                "turnId": turn,
+                                "callId": llm_call_id,
+                                "index": call_num,
+                                "phase": "completed",
+                                "provider": self.config.provider.kind.id(),
+                                "model": self.config.provider.model,
+                                "elapsedMs": model_elapsed_ms,
+                                "usage": call_usage.to_json(),
+                            }
+                        }
+                    }),
+                )
+                .await?;
             let inputs: Vec<crate::steering::Input> = response
                 .get("_steering_inputs")
                 .map(|v| serde_json::from_value(v.clone()))
@@ -536,10 +775,12 @@ impl Turn<'_> {
                 return Ok("end_turn");
             }
             for call in calls {
-                if tool_count >= self.config.limits.max_tool_calls {
+                if self.config.limits.max_tool_calls > 0
+                    && stats.tool_calls >= self.config.limits.max_tool_calls
+                {
                     return Ok("tool_call_budget");
                 }
-                tool_count += 1;
+                stats.tool_calls += 1;
                 let call_id = call["call_id"].as_str().context("Tool call has no ID")?;
                 ensure!(
                     used_calls.insert(call_id.to_owned()),
@@ -1056,5 +1297,127 @@ mod tests {
         })
         .await
         .expect("local cancellation regression exceeded its deadline");
+    }
+
+    #[test]
+    fn normalized_usage_maps_every_provider_shape_and_accumulates() {
+        let openai = NormalizedUsage::from_provider(&json!({
+            "input_tokens": 120,
+            "output_tokens": 30,
+            "total_tokens": 150,
+            "input_tokens_details": {"cached_tokens": 80},
+            "output_tokens_details": {"reasoning_tokens": 12}
+        }));
+        assert_eq!(
+            openai.to_json(),
+            json!({
+                "inputTokens": 120,
+                "outputTokens": 30,
+                "cacheReadTokens": 80,
+                "reasoningTokens": 12,
+                "totalTokens": 150
+            })
+        );
+
+        let anthropic = NormalizedUsage::from_provider(&json!({
+            "input_tokens": 50,
+            "output_tokens": 25,
+            "provider_usage": {
+                "input_tokens": 50,
+                "output_tokens": 25,
+                "cache_read_input_tokens": 200,
+                "cache_creation_input_tokens": 40
+            }
+        }));
+        assert_eq!(
+            anthropic.to_json(),
+            json!({
+                "inputTokens": 50,
+                "outputTokens": 25,
+                "cacheReadTokens": 200,
+                "cacheWriteTokens": 40,
+                "totalTokens": 315
+            })
+        );
+
+        let gemini = NormalizedUsage::from_provider(&json!({
+            "input_tokens": 300,
+            "output_tokens": 60,
+            "provider_usage": {
+                "promptTokenCount": 300,
+                "candidatesTokenCount": 60,
+                "cachedContentTokenCount": 100,
+                "thoughtsTokenCount": 15,
+                "totalTokenCount": 375
+            }
+        }));
+        assert_eq!(
+            gemini.to_json(),
+            json!({
+                "inputTokens": 300,
+                "outputTokens": 60,
+                "cacheReadTokens": 100,
+                "reasoningTokens": 15,
+                "totalTokens": 375
+            })
+        );
+
+        let chat = NormalizedUsage::from_provider(&json!({
+            "input_tokens": 90,
+            "output_tokens": 10,
+            "provider_usage": {
+                "prompt_tokens": 90,
+                "completion_tokens": 10,
+                "total_tokens": 100,
+                "prompt_tokens_details": {"cached_tokens": 20},
+                "completion_tokens_details": {"reasoning_tokens": 4}
+            }
+        }));
+        assert_eq!(
+            chat.to_json(),
+            json!({
+                "inputTokens": 90,
+                "outputTokens": 10,
+                "cacheReadTokens": 20,
+                "reasoningTokens": 4,
+                "totalTokens": 100
+            })
+        );
+
+        let ollama = NormalizedUsage::from_provider(&json!({
+            "input_tokens": 40,
+            "output_tokens": 15,
+            "provider_usage": {
+                "prompt_eval_count": 40,
+                "eval_count": 15
+            }
+        }));
+        assert_eq!(
+            ollama.to_json(),
+            json!({
+                "inputTokens": 40,
+                "outputTokens": 15,
+                "totalTokens": 55
+            })
+        );
+
+        let mock = NormalizedUsage::from_provider(&json!({"mock": true}));
+        assert_eq!(mock.to_json(), json!({}));
+
+        let mut total = NormalizedUsage::default();
+        total.add(&openai);
+        total.add(&anthropic);
+        total.add(&mock);
+        assert_eq!(
+            total.to_json(),
+            json!({
+                "inputTokens": 170,
+                "outputTokens": 55,
+                "cacheReadTokens": 280,
+                "cacheWriteTokens": 40,
+                "reasoningTokens": 12,
+                "totalTokens": 465
+            })
+        );
     }
 }

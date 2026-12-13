@@ -29,11 +29,23 @@ impl Peer {
         self.wire.send(value)
     }
     pub async fn compaction(&self, sid: &str, id: &str, status: &str) -> Result<()> {
-        let update = if self.compaction_supported.load(Ordering::SeqCst) {
-            json!({"sessionUpdate":"compaction_update","compactionId":id,"status":status})
-        } else {
-            json!({"sessionUpdate":if status=="in_progress"{"tool_call"}else{"tool_call_update"},"toolCallId":id,"title":"Compacting conversation","kind":"think","status":status})
-        };
+        self.compaction_with_summary(sid, id, status, None).await
+    }
+    pub async fn compaction_with_summary(
+        &self,
+        sid: &str,
+        id: &str,
+        status: &str,
+        summary: Option<&str>,
+    ) -> Result<()> {
+        let mut update = json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": id,
+            "status": status,
+        });
+        if let Some(text) = summary {
+            update["summary"] = json!([{"type": "text", "text": text}]);
+        }
         self.update(sid, update).await
     }
     pub async fn complete_public_message(&self, sid: &str, update: Option<Value>) -> Result<()> {

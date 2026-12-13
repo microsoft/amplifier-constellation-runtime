@@ -85,6 +85,9 @@ impl Provider {
             continuation_items: vec![],
         })
     }
+    pub(crate) fn context_tokens(&self) -> u64 {
+        self.context_tokens
+    }
     async fn headers(
         &self,
         mut request: reqwest::RequestBuilder,
@@ -251,7 +254,9 @@ impl Provider {
             body.as_object_mut().unwrap().remove("tools");
         }
         if !p.native.tools.is_empty() {
-            if matches!(p.kind, ProviderKind::Openai | ProviderKind::AzureOpenai) {
+            if matches!(p.kind, ProviderKind::Openai | ProviderKind::AzureOpenai)
+                && self.config.limits.max_tool_calls > 0
+            {
                 body["max_tool_calls"] = json!(self.config.limits.max_tool_calls);
             }
             if !body["tools"].is_array() {
@@ -800,5 +805,25 @@ mod tests {
         assert_eq!(items["anyOf"][0]["required"], json!(["name"]));
         assert_eq!(items["anyOf"][1]["required"], json!(["name"]));
         assert_eq!(normalized["required"], json!(["capabilities"]));
+    }
+
+    #[test]
+    fn responses_omits_max_tool_calls_when_unlimited_and_sends_when_positive() {
+        for kind in [ProviderKind::Openai, ProviderKind::AzureOpenai] {
+            let mut config = Config::initial("/".into(), "Fixture".into(), "fixture".into());
+            config.provider = crate::config::Provider::preset(kind, "fixture".into());
+            config.provider.endpoint = "http://127.0.0.1:9/v1/responses".into();
+            config.provider.auth = ProviderAuth::None;
+            config.provider.native.tools = vec![json!({"type":"web_search"})];
+            assert_eq!(config.limits.max_tool_calls, 0);
+            let provider = Provider::new(&config).unwrap();
+            let (_, body) = provider.request("", &[], &[]).unwrap();
+            assert!(body.get("max_tool_calls").is_none());
+
+            config.limits.max_tool_calls = 12;
+            let provider = Provider::new(&config).unwrap();
+            let (_, body) = provider.request("", &[], &[]).unwrap();
+            assert_eq!(body["max_tool_calls"], 12);
+        }
     }
 }

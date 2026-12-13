@@ -270,7 +270,7 @@ impl Driver {
             || self.pending.is_some()
             || self.auto_wait
             || self.awaiting_created
-            || self.created >= self.max
+            || (self.max > 0 && self.created >= self.max)
         {
             return Ok(());
         }
@@ -327,7 +327,7 @@ impl Driver {
             }
         }
         ensure!(
-            self.created < self.max,
+            self.max == 0 || self.created < self.max,
             "Logical turn model-call budget exhausted"
         );
         let mut body = request.body;
@@ -490,7 +490,7 @@ impl Driver {
                 self.messages = super::identity::Messages::default();
                 self.created += 1;
                 ensure!(
-                    self.created <= self.max,
+                    self.max == 0 || self.created <= self.max,
                     "Logical turn model-call budget exhausted"
                 );
                 if let Some(p) = self.pending.take() {
@@ -657,7 +657,7 @@ impl Driver {
                     let _ = reply.send(Ok(response));
                 } else {
                     ensure!(
-                        self.ready.len() < self.max,
+                        self.max == 0 || self.ready.len() < self.max,
                         "Unconsumed response budget exceeded"
                     );
                     self.ready.push_back(response);

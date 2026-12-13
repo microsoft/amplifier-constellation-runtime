@@ -194,4 +194,20 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn schema_documents_zero_as_unlimited_for_turn_call_limits() {
+        let schema = schema();
+        let limits = &schema["$defs"]["Limits"]["properties"];
+        for field in ["max_model_calls", "max_tool_calls", "turn_seconds"] {
+            assert_eq!(limits[field]["default"], 0, "{field} default");
+            let description = limits[field]["description"]
+                .as_str()
+                .expect("limit description");
+            assert!(
+                description.to_ascii_lowercase().contains("zero"),
+                "{field} description should document zero as unlimited: {description}"
+            );
+        }
+    }
 }
