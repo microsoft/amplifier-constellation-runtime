@@ -41,8 +41,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       CARGO_BUILD_TARGET: ${{ matrix.target }}
-      AGENT_RUNTIME_TEST_BINARY: ${{ github.workspace }}/target/${{ matrix.target }}/debug/${{ matrix.executable }}
-      RUNTIME_BINARY: ${{ github.workspace }}/target/${{ matrix.target }}/debug/${{ matrix.executable }}
+      AGENT_RUNTIME_TEST_BINARY: ${{ github.workspace }}/target/${{ matrix.target }}/release/${{ matrix.executable }}
+      RUNTIME_BINARY: ${{ github.workspace }}/target/${{ matrix.target }}/release/${{ matrix.executable }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -76,60 +76,50 @@ jobs:
         env:
           COMMAND_TEST_SECRET: must-not-reach-the-command
           COMMAND_TEST_TOKEN: must-not-reach-the-command
-      - run: cargo build --locked --features windows-appcontainer
-        if: runner.os == 'Windows'
-      - run: python tests/windows_protocol.py
-        if: runner.os == 'Windows'
       - run: cargo test --locked
         env:
           COMMAND_TEST_SECRET: must-not-reach-the-command
           COMMAND_TEST_TOKEN: must-not-reach-the-command
-      - run: cargo build --locked
-      - run: python tests/helper_bounds.py
-      - run: python tests/container_commands.py
-        if: runner.os == 'Linux'
-      - run: python tests/steering.py
-      - run: python tests/native_context.py
-      - run: python tests/context_capacity.py
-      - run: python tests/steering_fallback.py
-      - run: python tests/steering_pause.py
-      - run: python tests/protocol.py
-      - run: python tests/mcp_2026_07_28.py
-      - run: python tests/limits_and_observability.py
-      - run: python tests/mcp_tls.py
-      - run: python tests/images.py
-      - run: python tests/providers.py
-      - run: python tests/provider_identity.py
-      - run: python tests/model_selection.py
-      - run: python tests/native_tools_reconciliation.py
-      - run: python tests/capabilities.py
-      - run: python tests/computer.py
-      - run: python tests/tool_permissions.py
-      - run: python tests/management.py
-      - run: python tests/copilot_protocol.py
+      - run: cargo build --release --locked
       - run: python -m pip install -r bridges/copilot/requirements.txt
         if: runner.os == 'Linux'
-      - run: python tests/copilot_bridge.py
-        if: runner.os == 'Linux'
-      - run: python tests/install.py
-        if: runner.os == 'Linux'
-      - run: cargo build --release --locked
-      - name: Verify and package the actual native release
+      - name: Verify the actual native release
         shell: bash
-        env:
-          AGENT_RUNTIME_TEST_BINARY: ${{ github.workspace }}/target/${{ matrix.target }}/release/${{ matrix.executable }}
-          RUNTIME_BINARY: ${{ github.workspace }}/target/${{ matrix.target }}/release/${{ matrix.executable }}
         run: |
-          python tests/helper_bounds.py
-          python tests/native_context.py
-          python tests/protocol.py
-          python tests/tool_permissions.py
-          python tests/copilot_protocol.py
-          python tests/mcp_tls.py
-          python tests/provider_identity.py
-          python tests/native_tools_reconciliation.py
-          python tests/images.py Tests.test_named_document_roundtrip_and_session_load
-          python tests/windows_protocol.py
+          suites=(
+            tests/steering.py
+            tests/tool_permissions.py
+            tests/providers.py
+            tests/native_context.py
+            tests/capabilities.py
+            tests/protocol.py
+            tests/context_capacity.py
+            tests/images.py
+            tests/copilot_protocol.py
+            tests/computer.py
+            tests/steering_fallback.py
+            tests/limits_and_observability.py
+            tests/mcp_2026_07_28.py
+            tests/mcp_tls.py
+            tests/model_selection.py
+            tests/provider_identity.py
+            tests/native_tools_reconciliation.py
+            tests/steering_pause.py
+            tests/management.py
+            tests/helper_bounds.py
+            tests/windows_protocol.py
+          )
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            suites+=(
+              tests/container_commands.py
+              tests/copilot_bridge.py
+              tests/install.py
+            )
+          fi
+          python scripts/run_python_tests.py "${suites[@]}"
+      - name: Package the actual native release
+        shell: bash
+        run: |
           python scripts/package-release.py --binary "${{ github.workspace }}/target/${{ matrix.target }}/release/${{ matrix.executable }}" --platform "${{ matrix.platform }}" --source "${{ github.sha }}" --output dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
