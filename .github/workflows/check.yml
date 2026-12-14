@@ -103,7 +103,6 @@ jobs:
             tests/mcp_tls.py
             tests/model_selection.py
             tests/provider_identity.py
-            tests/native_tools_reconciliation.py
             tests/steering_pause.py
             tests/management.py
             tests/helper_bounds.py

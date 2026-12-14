@@ -154,12 +154,16 @@ an active turn are rejected, including across processes. Unknown values leave
 the choice and permissions unchanged. Model changes select the new model's
 configured default effort; reasoning changes affect only the current model.
 
-Model changes accept empty or ordinary text-only histories. Private reasoning,
-provider continuation, media, tool/effect history or unknown item shapes refuse
-a model change with a remedy to keep the model or explicitly start a new session.
-The runtime does not strip private state, rewrite old history, retry tools, or
-create a replacement session to make a switch work. Saved input uncertainty and
-original observations are retained. Reasoning changes keep the same model binding.
+Model changes accept empty, plain-text, settled tool-call/output, and non-signed
+same-provider assistant histories. Opaque or signed reasoning, compaction items,
+foreign provider continuation, unpaired tool calls, user media, active
+(uncompacted) tool images, or unknown item shapes refuse a model change with a
+remedy to keep the model or explicitly start a new session. Saved history in
+SQLite is never rewritten or deleted; on chat-completions-compatible routes,
+plain-text `reasoning`/`reasoning_content`/`thinking` fields produced by an
+earlier model are omitted from outbound wire requests to the new model. Saved
+input uncertainty and original observations are retained. Reasoning changes keep
+the same model binding.
 If an owner removes a saved option or changes its provider route/account
 configuration, that session fails visibly rather than silently falling back.
 Restore the option/configuration to continue it. Older runtimes do not understand

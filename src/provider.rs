@@ -146,6 +146,15 @@ impl Provider {
         items: &[Value],
         tools: &[Value],
     ) -> Result<(reqwest::Url, Value)> {
+        self.request_with_switch(instructions, items, tools, false)
+    }
+    fn request_with_switch(
+        &self,
+        instructions: &str,
+        items: &[Value],
+        tools: &[Value],
+        model_switched: bool,
+    ) -> Result<(reqwest::Url, Value)> {
         let p = &self.config.provider;
         let mut url = reqwest::Url::parse(&p.endpoint)?;
         let max = self.config.limits.max_output_tokens;
@@ -229,7 +238,12 @@ impl Provider {
             }
             ProviderKind::Ollama | ProviderKind::ChatCompletions | ProviderKind::Litellm => {
                 let mut messages = vec![json!({"role":"system","content":instructions})];
-                messages.extend(history::messages(p.kind, items)?);
+                messages.extend(history::messages_for_model(
+                    p.kind,
+                    &p.model,
+                    model_switched,
+                    items,
+                )?);
                 let ts:Vec<_>=tools.iter().map(|t|json!({"type":"function","function":{"name":t["name"],"description":t["description"],"parameters":t["parameters"]}})).collect();
                 let mut b = json!({"model":p.model,"messages":messages,"tools":ts,"stream":true});
                 if p.kind == ProviderKind::Ollama {
@@ -380,6 +394,16 @@ impl Provider {
             self.context_tokens = compaction::context_tokens(&response["usage"]);
             // The reply keeps a record of what it was produced after, so a
             // later view can tell whether its reasoning still follows that.
+            if matches!(
+                self.config.provider.kind,
+                ProviderKind::ChatCompletions | ProviderKind::Litellm | ProviderKind::Ollama
+            ) && let Some(reply) = response["output"]
+                .as_array_mut()
+                .and_then(|output| output.first_mut())
+                .filter(|item| item["type"] == "provider_state")
+            {
+                reply["_model"] = json!(self.config.provider.model);
+            }
             if self.config.provider.kind == ProviderKind::Anthropic
                 && let Some(reply) = response["output"]
                     .as_array_mut()
@@ -461,7 +485,8 @@ impl Provider {
             messages.finish(&mut response);
             return Ok(response);
         }
-        let (url, body) = self.request(instructions, items, tools)?;
+        let model_switched = inbox.store.has_model_switch(sid)?;
+        let (url, body) = self.request_with_switch(instructions, items, tools, model_switched)?;
         if p.kind == ProviderKind::Openai {
             if self.websocket.is_none() {
                 self.websocket = Some(

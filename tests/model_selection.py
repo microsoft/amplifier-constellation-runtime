@@ -1,8 +1,11 @@
 """Actual ACP subprocess and local provider, including durable choices and refusals."""
 from contextlib import closing
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import sqlite3
 import subprocess
+import threading
 import unittest
 
 import protocol
@@ -213,6 +216,174 @@ class Tests(unittest.TestCase):
                                     capture_output=True, text=True, timeout=10)
             self.assertNotEqual(result.returncode, 0, result.stdout)
         self.path.write_text(json.dumps(original))
+
+    def test_chat_completions_switches_after_plain_reply_and_settled_tool_call(self):
+        requests = []
+
+        class ChatHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                body = json.loads(self.rfile.read(length))
+                requests.append(body)
+                last_user = next(
+                    (m.get('content', '') for m in reversed(body['messages']) if m.get('role') == 'user'),
+                    '',
+                )
+                has_tool_result = any(m.get('role') == 'tool' for m in body['messages'])
+                if 'call tool now' in str(last_user) and not has_tool_result:
+                    chunks = [
+                        {'choices': [{'delta': {
+                            'role': 'assistant',
+                            'reasoning_content': 'model-b-tool-plan',
+                            'tool_calls': [{'index': 0, 'id': 'call_1', 'type': 'function',
+                                            'function': {'name': 'workspace_list', 'arguments': '{}'}}],
+                        }}]},
+                        {'choices': [{'delta': {}, 'finish_reason': 'tool_calls'}]},
+                    ]
+                else:
+                    chunks = [
+                        {'choices': [{'delta': {
+                            'role': 'assistant',
+                            'reasoning_content': f"secret-thought-from-{body['model']}",
+                            'content': f"reply from {body['model']}",
+                        }}]},
+                        {'choices': [{'delta': {}, 'finish_reason': 'stop'}]},
+                    ]
+                payload = ''.join(f'data: {json.dumps(c)}\n\n' for c in chunks) + 'data: [DONE]\n\n'
+                encoded = payload.encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Content-Length', str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), ChatHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            config = json.loads(self.path.read_text())
+            config['provider']['kind'] = 'chat-completions'
+            config['provider']['endpoint'] = f'http://127.0.0.1:{server.server_address[1]}/v1/chat/completions'
+            config['provider']['model'] = 'local-m1'
+            config['model_options'] = [
+                {'model': 'local-m1', 'name': 'Model 1', 'reasoning_efforts': ['default', 'low']},
+                {'model': 'local-m2', 'name': 'Model 2', 'reasoning_effort': 'low', 'reasoning_efforts': ['low', 'high']},
+                {'model': 'local-m3', 'name': 'Model 3', 'reasoning_efforts': ['default']},
+            ]
+            self.path.write_text(json.dumps(config))
+
+            c = self.client()
+            sid = self.new(c)
+            # Turn 1 on local-m1 (plain reply with reasoning_content).
+            self.prompt(c, sid, 'remember cobalt')
+            self.assertEqual(requests[-1]['model'], 'local-m1')
+
+            # Switch to local-m2 after plain reply: must succeed and keep SQLite intact.
+            before_switch = self.snapshot(sid)
+            self.assertIn('result', self.select(c, sid, 'model', 'local-m2'))
+            self.assertEqual(before_switch['sessions'], self.snapshot(sid)['sessions'])
+
+            # Turn 2 on local-m2: sees Turn 1 text, omits local-m1 reasoning_content on wire.
+            self.prompt(c, sid, 'call tool now')
+            tool_turn_req = requests[-2]
+            self.assertEqual(tool_turn_req['model'], 'local-m2')
+            self.assertIn('remember cobalt', json.dumps(tool_turn_req['messages']))
+            self.assertNotIn('secret-thought-from-local-m1', json.dumps(tool_turn_req['messages']))
+            # Second step of Turn 2 (after tool result) keeps local-m2's own reasoning_content.
+            self.assertIn('model-b-tool-plan', json.dumps(requests[-1]['messages']))
+
+            # Switch to local-m3 after settled tool call: must succeed!
+            self.assertIn('result', self.select(c, sid, 'model', 'local-m3'))
+            self.prompt(c, sid, 'final recall')
+            final_req = requests[-1]
+            self.assertEqual(final_req['model'], 'local-m3')
+            wire = json.dumps(final_req['messages'])
+            self.assertIn('remember cobalt', wire)
+            self.assertIn('workspace_list', wire)
+            self.assertNotIn('secret-thought-from-local-m1', wire)
+            self.assertNotIn('model-b-tool-plan', wire)
+            self.assertNotIn('secret-thought-from-local-m2', wire)
+
+            # SQLite still holds the original untouched reasoning_content from all models.
+            with closing(sqlite3.connect(self.home / 'history.sqlite3')) as db:
+                saved_items = db.execute('SELECT items FROM sessions WHERE id=?', (sid,)).fetchone()[0]
+            self.assertIn('secret-thought-from-local-m1', saved_items)
+            self.assertIn('model-b-tool-plan', saved_items)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_active_tool_images_refuse_while_archived_tool_images_allow_switch(self):
+        config = json.loads(self.path.read_text())
+        config['limits']['max_context_bytes'] = 4096
+        config['context']['auto_compact'] = True
+        config['context']['retain_recent_turns'] = 1
+        self.path.write_text(json.dumps(config))
+        c = self.client()
+
+        # Active (uncompacted) _tool_images must refuse model switch.
+        active_sid = self.new(c)
+        active_items = [
+            {'role': 'user', 'content': 'short'},
+            {'type': 'function_call', 'call_id': 'c1', 'name': 'snap', 'arguments': '{}'},
+            {'type': 'function_call_output', 'call_id': 'c1', 'output': 'ok',
+             '_tool_images': [{'mimeType': 'image/png', 'data': 'AAAA'}]},
+        ]
+        with closing(sqlite3.connect(self.home / 'history.sqlite3')) as db, db:
+            db.execute('UPDATE sessions SET items=? WHERE id=?', (json.dumps(active_items), active_sid))
+        self.assertIn('error', self.select(c, active_sid, 'model', 'fixture-fast'))
+
+        # Archived (compacted-out) _tool_images must allow model switch.
+        archived_sid = self.new(c)
+        archived_items = [
+            {'role': 'user', 'content': 'old turn ' + ('x' * 4200)},
+            {'type': 'function_call', 'call_id': 'c1', 'name': 'snap', 'arguments': '{}'},
+            {'type': 'function_call_output', 'call_id': 'c1', 'output': 'ok',
+             '_tool_images': [{'mimeType': 'image/png', 'data': 'AAAA'}]},
+            {'role': 'user', 'content': 'latest turn'},
+            {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'latest reply'}]},
+        ]
+        with closing(sqlite3.connect(self.home / 'history.sqlite3')) as db, db:
+            db.execute('UPDATE sessions SET items=? WHERE id=?', (json.dumps(archived_items), archived_sid))
+        self.assertIn('result', self.select(c, archived_sid, 'model', 'fixture-fast'))
+
+    def test_native_tools_change_preserves_saved_session_and_legacy_route(self):
+        c = self.client()
+        sid = self.new(c)
+        self.assertIn('result', self.select(c, sid, 'model', 'fixture-fast'))
+        self.prompt(c, sid, 'before native tool change')
+        # Also simulate a legacy-route saved session from earlier runtimes (hashed full provider minus 4 keys).
+        legacy_sid = self.new(c)
+        self.assertIn('result', self.select(c, legacy_sid, 'model', 'fixture-fast'))
+        cfg = json.loads(self.path.read_text())
+        provider_legacy = json.loads(json.dumps(cfg['provider']))
+        for k in ('model', 'reasoning_effort', 'allow_unverified_model', 'token_limit_parameter'):
+            provider_legacy.pop(k, None)
+        legacy_hash = hashlib.sha256(
+            json.dumps(provider_legacy, sort_keys=True, separators=(',', ':')).encode()
+        ).hexdigest()
+        with closing(sqlite3.connect(self.home / 'history.sqlite3')) as db, db:
+            row = json.loads(db.execute(
+                'SELECT data FROM session_model_choices WHERE session=?', (legacy_sid,)
+            ).fetchone()[0])
+            row['route'] = legacy_hash
+            db.execute('UPDATE session_model_choices SET data=? WHERE session=?',
+                       (json.dumps(row), legacy_sid))
+        c.close()
+        self.clients.remove(c)
+
+        # Add a native provider tool — neither session should break or need reconciliation.
+        cfg['provider'].setdefault('native', {})['tools'] = [{'type': 'web_search'}]
+        self.path.write_text(json.dumps(cfg))
+        c = self.client()
+        for session_id in (sid, legacy_sid):
+            loaded = c.call('session/load', {'sessionId': session_id, 'cwd': str(self.work), 'mcpServers': []})
+            self.assertIn('result', loaded, loaded)
+            values = {x['id']: x['currentValue'] for x in loaded['result']['configOptions']}
+            self.assertEqual(values['model'], 'fixture-fast')
 
 
 if __name__ == '__main__':
