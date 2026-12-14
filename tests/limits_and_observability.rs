@@ -437,3 +437,93 @@ async fn local_compaction_emits_compaction_update_with_summary() {
     assert!(text.contains("Compacted"));
     assert!(!text.contains("PRIVATE_SECRET"));
 }
+
+#[tokio::test]
+async fn mid_turn_tool_compaction_keeps_long_sweep_running_and_emits_compaction_update() {
+    let server = SseServer::start(|call| {
+        if call <= 5 {
+            let idx = call - 1;
+            let path = format!("batch-{idx}.txt");
+            let args = json!({"path": path}).to_string();
+            vec![
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": format!("read-{idx}"),
+                                "type": "function",
+                                "function": {"name": "workspace_read", "arguments": args}
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                }),
+                json!({
+                    "choices": [],
+                    "usage": {"prompt_tokens": 200, "completion_tokens": 20, "total_tokens": 220}
+                }),
+            ]
+        } else {
+            chat_text_events("All 5 batches processed.", 250)
+        }
+    })
+    .await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("state");
+    let work = temp.path().join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    for i in 0..5 {
+        let body = format!("BATCH_MARKER_{i}\n{}", "record payload line\n".repeat(250));
+        std::fs::write(work.join(format!("batch-{i}.txt")), body).unwrap();
+    }
+
+    let mut config = Config::initial(work.clone(), "Sweep".into(), "fixture".into());
+    config.provider =
+        agent_runtime::config::Provider::preset(ProviderKind::ChatCompletions, "fixture".into());
+    config.provider.endpoint = server.url.clone();
+    config.provider.auth = ProviderAuth::None;
+    config.limits.max_context_bytes = 28_000;
+    config.context.provider_compaction = false;
+    config.validate(&home).unwrap();
+
+    let store = Store::open(home).unwrap();
+    let session = store.create(work, Mode::ReadOnly).unwrap();
+    let (result, updates) = run_turn(&config, &store, &session.id, "Read all 5 batches.").await;
+    assert_eq!(result["stopReason"], "end_turn");
+    let meta = &result["_meta"]["io.github.bkrabach.agent-runtime"];
+    assert_eq!(meta["modelCalls"], 6);
+    assert_eq!(meta["toolCalls"], 5);
+
+    let compactions: Vec<_> = updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "compaction_update")
+        .collect();
+    assert!(
+        !compactions.is_empty(),
+        "expected mid-turn compaction_update notifications"
+    );
+    let summary = compactions[0]["summary"][0]["text"].as_str().unwrap();
+    assert!(
+        summary.contains("earlier tool outputs in this turn"),
+        "unexpected summary: {summary}"
+    );
+
+    // Every original tool output remains intact in durable SQLite history.
+    let saved = store.load(&session.id).unwrap();
+    let tool_outputs: Vec<&str> = saved
+        .items
+        .iter()
+        .filter(|i| i["type"] == "function_call_output")
+        .filter_map(|i| i["output"].as_str())
+        .collect();
+    assert_eq!(tool_outputs.len(), 5);
+    for (i, output) in tool_outputs.iter().enumerate() {
+        assert!(
+            output.contains(&format!("BATCH_MARKER_{i}")),
+            "missing original marker {i} in saved history"
+        );
+    }
+}

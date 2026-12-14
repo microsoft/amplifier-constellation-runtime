@@ -570,12 +570,23 @@ impl Turn<'_> {
                     checkpoint.clone(),
                 )?;
                 let id = format!("local-{}", crate::store::id());
-                let summary = format!(
-                    "Compacted {} earlier items from {} bytes to {} bytes (full history preserved).",
-                    checkpoint["prefix_items"].as_u64().unwrap_or(0),
-                    checkpoint["original_context_bytes"].as_u64().unwrap_or(0),
-                    checkpoint["model_context_bytes"].as_u64().unwrap_or(0),
-                );
+                let prefix_items = checkpoint["prefix_items"].as_u64().unwrap_or(0);
+                let mid_turn_outputs = checkpoint["mid_turn_compacted_outputs"]
+                    .as_u64()
+                    .unwrap_or(0);
+                let orig_bytes = checkpoint["original_context_bytes"].as_u64().unwrap_or(0);
+                let model_bytes = checkpoint["model_context_bytes"].as_u64().unwrap_or(0);
+                let summary = match (prefix_items, mid_turn_outputs) {
+                    (0, mid) if mid > 0 => format!(
+                        "Compacted {mid} earlier tool outputs in this turn from {orig_bytes} bytes to {model_bytes} bytes (full history preserved)."
+                    ),
+                    (prefix, mid) if mid > 0 => format!(
+                        "Compacted {prefix} earlier items and {mid} earlier tool outputs in this turn from {orig_bytes} bytes to {model_bytes} bytes (full history preserved)."
+                    ),
+                    (prefix, _) => format!(
+                        "Compacted {prefix} earlier items from {orig_bytes} bytes to {model_bytes} bytes (full history preserved)."
+                    ),
+                };
                 self.peer
                     .compaction_with_summary(&self.session.id, &id, "completed", Some(&summary))
                     .await?;
