@@ -267,11 +267,8 @@ async fn default_unlimited_turn_runs_past_sixteen_calls_and_emits_usage_updates(
         let running = usage_updates[(i - 1) * 2];
         let completed = usage_updates[(i - 1) * 2 + 1];
         let expected_call_id = format!("{turn_id}:llm:{i}");
-        assert_eq!(
-            running["size"],
-            config.context.compact_threshold_tokens as u64
-        );
-        assert!(running["used"].as_u64().is_some());
+        assert_eq!(running["size"], config.context_window_tokens() as u64);
+        assert!(running["used"].as_u64().is_some_and(|used| used > 0));
         let r_meta = &running["_meta"]["io.github.bkrabach.agent-runtime"];
         assert_eq!(r_meta["kind"], "llm");
         assert_eq!(r_meta["turnId"], turn_id);
@@ -283,10 +280,7 @@ async fn default_unlimited_turn_runs_past_sixteen_calls_and_emits_usage_updates(
 
         let expected_prompt = 100 + (i as u64) * 10;
         assert_eq!(completed["used"], expected_prompt + 20);
-        assert_eq!(
-            completed["size"],
-            config.context.compact_threshold_tokens as u64
-        );
+        assert_eq!(completed["size"], config.context_window_tokens() as u64);
         let c_meta = &completed["_meta"]["io.github.bkrabach.agent-runtime"];
         assert_eq!(c_meta["kind"], "llm");
         assert_eq!(c_meta["turnId"], turn_id);
@@ -524,6 +518,161 @@ async fn mid_turn_tool_compaction_keeps_long_sweep_running_and_emits_compaction_
         assert!(
             output.contains(&format!("BATCH_MARKER_{i}")),
             "missing original marker {i} in saved history"
+        );
+    }
+}
+
+#[tokio::test]
+async fn token_calibrated_compaction_triggers_before_byte_limit_and_persists_ratio() {
+    // Provider reports dense tokenization (~2.0 bytes/token) via high prompt_tokens.
+    // Even with a large 4 MB max_context_bytes ceiling, calibrated token budgeting
+    // triggers mid-turn compaction against compact_threshold_tokens and records
+    // token telemetry in model.started / model.finished / context.compacted.
+    let server = SseServer::start(|call| {
+        if call <= 4 {
+            let idx = call - 1;
+            let path = format!("dense-{idx}.json");
+            let args = json!({"path": path}).to_string();
+            // Call 1 sends ~5.5 KB -> reporting 2750 prompt_tokens calibrates ~2.0 bytes/token.
+            let prompt_tokens = match call {
+                1 => 2_750,
+                2 => 5_500,
+                3 => 8_000,
+                _ => 9_000,
+            };
+            vec![
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": format!("dense-{idx}"),
+                                "type": "function",
+                                "function": {"name": "workspace_read", "arguments": args}
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                }),
+                json!({
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": 20,
+                        "total_tokens": prompt_tokens + 20
+                    }
+                }),
+            ]
+        } else {
+            chat_text_events("Token-budgeted sweep finished.", 4_000)
+        }
+    })
+    .await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("state");
+    let work = temp.path().join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    for i in 0..4 {
+        let body = format!(
+            "{{\"batch\":\"DENSE_MARKER_{i}\",\"ids\":[{}]}}",
+            (0..220)
+                .map(|j| format!("\"id-{i}-{j:04}-ABCDEF0123456789\""))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        std::fs::write(work.join(format!("dense-{i}.json")), body).unwrap();
+    }
+
+    let mut config = Config::initial(work.clone(), "Dense".into(), "fixture".into());
+    config.provider =
+        agent_runtime::config::Provider::preset(ProviderKind::ChatCompletions, "fixture".into());
+    config.provider.endpoint = server.url.clone();
+    config.provider.auth = ProviderAuth::None;
+    // Large byte ceiling (4 MB), tight token threshold (8,000 tokens).
+    config.limits.max_context_bytes = 4_000_000;
+    config.context.compact_threshold_tokens = 8_000;
+    config.context.provider_compaction = false;
+    config.validate(&home).unwrap();
+
+    let store = Store::open(home).unwrap();
+    let session = store.create(work, Mode::ReadOnly).unwrap();
+    let (result, updates) =
+        run_turn(&config, &store, &session.id, "Read 4 dense JSON files.").await;
+    assert_eq!(result["stopReason"], "end_turn");
+    let meta = &result["_meta"]["io.github.bkrabach.agent-runtime"];
+    assert_eq!(meta["modelCalls"], 5);
+    assert_eq!(meta["toolCalls"], 4);
+
+    // Mid-turn compaction fired purely on calibrated token budget (total bytes << 4 MB).
+    let compactions: Vec<_> = updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "compaction_update")
+        .collect();
+    assert!(
+        !compactions.is_empty(),
+        "expected token-driven mid-turn compaction well below 4 MB byte ceiling"
+    );
+    let summary = compactions[0]["summary"][0]["text"].as_str().unwrap();
+    assert!(
+        summary.contains("tokens"),
+        "expected token summary: {summary}"
+    );
+
+    // Events include calibrated bytes_per_token, estimated_input_tokens, and token_budget.
+    let events = store.events(&session.id).unwrap();
+    let events = events.as_array().unwrap();
+    let started: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["kind"] == "model.started")
+        .collect();
+    assert_eq!(started.len(), 5);
+    // Events are ordered newest-first; the latest model.started is calibrated.
+    assert_eq!(started[0]["data"]["calibrator_calibrated"], true);
+    assert!(
+        started[0]["data"]["estimated_input_tokens"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(started[0]["data"]["token_budget"].as_u64().unwrap() > 0);
+    assert_eq!(started[0]["data"]["compact_target_tokens"], 8_000);
+    assert!(started[0]["data"]["bytes_per_token"].as_f64().unwrap() < 3.0);
+
+    let compacted_events: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["kind"] == "context.compacted")
+        .collect();
+    assert!(!compacted_events.is_empty());
+    assert!(
+        compacted_events[0]["data"]["estimated_model_tokens"]
+            .as_u64()
+            .unwrap()
+            < compacted_events[0]["data"]["estimated_original_tokens"]
+                .as_u64()
+                .unwrap()
+    );
+    assert_eq!(compacted_events[0]["data"]["compact_target_tokens"], 8_000);
+
+    // Calibrated ratio is persisted and loaded by subsequent turns in the same session.
+    let persisted_bpt = store
+        .latest_bytes_per_token(&session.id)
+        .unwrap()
+        .expect("expected persisted calibrated bytes_per_token");
+    assert!(
+        (1.5..=4.5).contains(&persisted_bpt),
+        "unexpected persisted bytes_per_token: {persisted_bpt}"
+    );
+
+    // Complete original JSON outputs remain untouched in SQLite history.
+    let saved = store.load(&session.id).unwrap();
+    for i in 0..4 {
+        assert!(
+            saved.items.iter().any(|item| item["output"]
+                .as_str()
+                .is_some_and(|s| s.contains(&format!("DENSE_MARKER_{i}")))),
+            "missing DENSE_MARKER_{i} in durable history"
         );
     }
 }

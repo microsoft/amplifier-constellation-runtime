@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NormalizedUsage {
     pub input_tokens: Option<u64>,
+    pub effective_input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cache_read_tokens: Option<u64>,
     pub cache_write_tokens: Option<u64>,
@@ -75,6 +76,20 @@ impl NormalizedUsage {
             .or_else(|| raw["totalTokenCount"].as_u64())
             .or_else(|| provider["total_tokens"].as_u64())
             .or_else(|| provider["totalTokenCount"].as_u64());
+        // Anthropic reports cache read/creation tokens separately from input_tokens.
+        let is_anthropic_split = raw.get("cache_read_input_tokens").is_some()
+            || raw.get("cache_creation_input_tokens").is_some()
+            || provider.get("cache_read_input_tokens").is_some()
+            || provider.get("cache_creation_input_tokens").is_some();
+        let effective_input_tokens = if is_anthropic_split {
+            let sum = input_tokens
+                .unwrap_or(0)
+                .saturating_add(cache_read_tokens.unwrap_or(0))
+                .saturating_add(cache_write_tokens.unwrap_or(0));
+            (sum > 0).then_some(sum)
+        } else {
+            input_tokens.filter(|v| *v > 0)
+        };
         let total_tokens = explicit_total.or_else(|| {
             if input_tokens.is_none()
                 && output_tokens.is_none()
@@ -84,11 +99,6 @@ impl NormalizedUsage {
             {
                 return None;
             }
-            // Anthropic reports cache read/creation tokens separately from input_tokens.
-            let is_anthropic_split = raw.get("cache_read_input_tokens").is_some()
-                || raw.get("cache_creation_input_tokens").is_some()
-                || provider.get("cache_read_input_tokens").is_some()
-                || provider.get("cache_creation_input_tokens").is_some();
             let mut sum = input_tokens
                 .unwrap_or(0)
                 .saturating_add(output_tokens.unwrap_or(0));
@@ -101,6 +111,7 @@ impl NormalizedUsage {
         });
         Self {
             input_tokens,
+            effective_input_tokens,
             output_tokens,
             cache_read_tokens,
             cache_write_tokens,
@@ -381,6 +392,9 @@ impl Turn<'_> {
         stats: &mut TurnStats,
     ) -> Result<&'static str> {
         let mut provider = Provider::new(self.config)?;
+        if let Some(bpt) = self.store.latest_bytes_per_token(&self.session.id)? {
+            provider.set_calibrator(crate::context::TokenCalibrator::from_observed(bpt));
+        }
         if !self.mcp.unavailable.is_empty() {
             self.store.event(
                 &self.session.id,
@@ -479,11 +493,9 @@ impl Turn<'_> {
             // Candidates live in the durable inbox until the provider completes.
             // Rejected or ambiguous input must not become authoritative history
             // and silently reappear in a later request after reconciliation.
-            let fixed_bytes = instructions.len() + serde_json::to_vec(&definitions)?.len();
-            ensure!(
-                fixed_bytes < self.config.limits.max_context_bytes,
-                "Instructions and tool definitions exceed the context budget"
-            );
+            let tools_bytes = serde_json::to_vec(&definitions)?.len();
+            let fixed_bytes = instructions.len() + tools_bytes;
+            let budget = provider.context_budget(fixed_bytes)?;
             let capacity_blocker = if !self.config.context.auto_compact {
                 Some("compaction_disabled")
             } else if call_index == 0 {
@@ -502,7 +514,13 @@ impl Turn<'_> {
                     &self.session.items,
                     &instructions,
                     &definitions,
-                    (self.store, &self.session.id, turn, active_turn_start),
+                    (
+                        self.store,
+                        &self.session.id,
+                        turn,
+                        active_turn_start,
+                        budget,
+                    ),
                     self.peer,
                     &self.cancel,
                 )
@@ -530,7 +548,7 @@ impl Turn<'_> {
             // The prepared view already ends with the inputs waiting at this
             // boundary; they count against the same budget.
             let required_bytes = crate::media::context_bytes(&view.items)?;
-            let available_bytes = self.config.limits.max_context_bytes - fixed_bytes;
+            let available_bytes = budget.hard_items_bytes;
             if required_bytes > available_bytes {
                 let capacity = crate::context::ActiveTurnCapacity {
                     required_bytes,
@@ -576,15 +594,31 @@ impl Turn<'_> {
                     .unwrap_or(0);
                 let orig_bytes = checkpoint["original_context_bytes"].as_u64().unwrap_or(0);
                 let model_bytes = checkpoint["model_context_bytes"].as_u64().unwrap_or(0);
+                let orig_tokens = checkpoint["estimated_original_tokens"]
+                    .as_u64()
+                    .unwrap_or_else(|| {
+                        provider
+                            .calibrator()
+                            .estimate_tokens((orig_bytes as usize).saturating_add(fixed_bytes))
+                            as u64
+                    });
+                let model_tokens = checkpoint["estimated_model_tokens"]
+                    .as_u64()
+                    .unwrap_or_else(|| {
+                        provider
+                            .calibrator()
+                            .estimate_tokens((model_bytes as usize).saturating_add(fixed_bytes))
+                            as u64
+                    });
                 let summary = match (prefix_items, mid_turn_outputs) {
                     (0, mid) if mid > 0 => format!(
-                        "Compacted {mid} earlier tool outputs in this turn from {orig_bytes} bytes to {model_bytes} bytes (full history preserved)."
+                        "Compacted {mid} earlier tool outputs in this turn (~{orig_tokens} -> ~{model_tokens} tokens; {orig_bytes} -> {model_bytes} bytes, full history preserved)."
                     ),
                     (prefix, mid) if mid > 0 => format!(
-                        "Compacted {prefix} earlier items and {mid} earlier tool outputs in this turn from {orig_bytes} bytes to {model_bytes} bytes (full history preserved)."
+                        "Compacted {prefix} earlier items and {mid} earlier tool outputs in this turn (~{orig_tokens} -> ~{model_tokens} tokens; {orig_bytes} -> {model_bytes} bytes, full history preserved)."
                     ),
                     (prefix, _) => format!(
-                        "Compacted {prefix} earlier items from {orig_bytes} bytes to {model_bytes} bytes (full history preserved)."
+                        "Compacted {prefix} earlier items (~{orig_tokens} -> ~{model_tokens} tokens; {orig_bytes} -> {model_bytes} bytes, full history preserved)."
                     ),
                 };
                 self.peer
@@ -593,19 +627,39 @@ impl Turn<'_> {
             }
             let call_num = call_index + 1;
             let llm_call_id = format!("{turn}:llm:{call_num}");
-            let context_size = self.config.context.compact_threshold_tokens as u64;
+            let sent_bytes = required_bytes.saturating_add(fixed_bytes);
+            let estimated_input_tokens = provider.calibrator().estimate_tokens(sent_bytes);
+            let context_size = budget.window_tokens as u64;
             self.store.event(
                 &self.session.id,
                 Some(turn),
                 "model.started",
-                json!({"index":call_num,"history_items":self.session.items.len(),"history_bytes":serde_json::to_vec(&self.session.items)?.len(),"model_items":view.items.len(),"model_context_bytes":serde_json::to_vec(&view.items)?.len(),"counted_model_context_bytes":crate::media::context_bytes(&view.items)?,"instructions_bytes":instructions.len(),"tool_definitions_bytes":serde_json::to_vec(&definitions)?.len(),"tool_definitions":definitions.len(),"context_limit_bytes":self.config.limits.max_context_bytes}),
+                json!({
+                    "index": call_num,
+                    "history_items": self.session.items.len(),
+                    "history_bytes": serde_json::to_vec(&self.session.items)?.len(),
+                    "model_items": view.items.len(),
+                    "model_context_bytes": serde_json::to_vec(&view.items)?.len(),
+                    "counted_model_context_bytes": required_bytes,
+                    "instructions_bytes": instructions.len(),
+                    "tool_definitions_bytes": tools_bytes,
+                    "tool_definitions": definitions.len(),
+                    "context_limit_bytes": self.config.limits.max_context_bytes,
+                    "effective_context_limit_bytes": budget.hard_total_bytes,
+                    "context_window_tokens": budget.window_tokens,
+                    "token_budget": budget.hard_token_limit,
+                    "compact_target_tokens": budget.target_tokens,
+                    "estimated_input_tokens": estimated_input_tokens,
+                    "bytes_per_token": provider.calibrator().rounded_bytes_per_token(),
+                    "calibrator_calibrated": provider.calibrator().is_calibrated(),
+                }),
             )?;
             self.peer
                 .update(
                     &self.session.id,
                     json!({
                         "sessionUpdate": "usage_update",
-                        "used": provider.context_tokens(),
+                        "used": estimated_input_tokens as u64,
                         "size": context_size,
                         "_meta": {
                             "io.github.bkrabach.agent-runtime": {
@@ -634,13 +688,24 @@ impl Turn<'_> {
                 )
                 .await?;
             let model_elapsed_ms = model_started.elapsed().as_millis();
+            let call_usage = NormalizedUsage::from_provider(&response["usage"]);
+            if let Some(input_tokens) = call_usage.effective_input_tokens {
+                provider.observe_token_ratio(sent_bytes, input_tokens);
+            }
             self.store.event(
                 &self.session.id,
                 Some(turn),
                 "model.finished",
-                json!({"index":call_num,"usage":response["usage"],"status":response["status"],"elapsed_ms":model_elapsed_ms}),
+                json!({
+                    "index": call_num,
+                    "usage": response["usage"],
+                    "status": response["status"],
+                    "elapsed_ms": model_elapsed_ms,
+                    "sent_bytes": sent_bytes,
+                    "bytes_per_token": provider.calibrator().rounded_bytes_per_token(),
+                    "calibrated": provider.calibrator().is_calibrated(),
+                }),
             )?;
-            let call_usage = NormalizedUsage::from_provider(&response["usage"]);
             stats.model_calls += 1;
             stats.usage.add(&call_usage);
             let used_tokens = {
@@ -648,7 +713,9 @@ impl Turn<'_> {
                 if observed > 0 {
                     observed
                 } else {
-                    call_usage.total_tokens.unwrap_or(0)
+                    call_usage
+                        .total_tokens
+                        .unwrap_or(estimated_input_tokens as u64)
                 }
             };
             self.peer

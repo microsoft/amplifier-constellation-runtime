@@ -1,9 +1,13 @@
 use agent_runtime::{
     config::{
-        Config, DEFAULT_CONTEXT_BYTES, LARGE_CONTEXT_BYTES, Mode, ProviderKind,
-        default_context_bytes_for,
+        Config, DEFAULT_CONTEXT_BYTES, DEFAULT_CONTEXT_WINDOW_TOKENS,
+        GEMINI_LARGE_CONTEXT_WINDOW_TOKENS, LARGE_CONTEXT_BYTES, LARGE_CONTEXT_WINDOW_TOKENS, Mode,
+        ProviderKind, context_window_tokens_for, default_context_bytes_for,
     },
-    context::{ActiveTurnCapacity, Policy, history, prepare},
+    context::{
+        ActiveTurnCapacity, ContextBudget, DEFAULT_BYTES_PER_TOKEN, MAX_BYTES_PER_TOKEN,
+        MIN_BYTES_PER_TOKEN, Policy, TokenCalibrator, history, prepare, prepare_with_target,
+    },
     management,
     store::Store,
 };
@@ -468,4 +472,161 @@ fn large_context_models_get_higher_default_max_context_bytes() {
     assert_eq!(large_cfg.limits.max_context_bytes, LARGE_CONTEXT_BYTES);
     let small_cfg = Config::initial(temp.path().into(), "Small".into(), "fixture".into());
     assert_eq!(small_cfg.limits.max_context_bytes, DEFAULT_CONTEXT_BYTES);
+}
+
+#[test]
+fn token_calibrator_and_context_budget_guard_dense_json_within_model_window() {
+    let mut cal = TokenCalibrator::default();
+    assert_eq!(cal.bytes_per_token(), DEFAULT_BYTES_PER_TOKEN);
+    assert!(!cal.is_calibrated());
+    assert_eq!(cal.estimate_tokens(3_000), 1_000);
+    assert_eq!(cal.estimate_tokens(3_001), 1_001);
+    assert_eq!(cal.tokens_to_bytes(1_000), 3_000);
+
+    // Dense JSON (~2.8 bytes/token) updates live calibration.
+    cal.observe(280_000, 100_000);
+    assert!(cal.is_calibrated());
+    assert!((cal.bytes_per_token() - 2.8).abs() < 1e-9);
+
+    // Extreme outliers clamp cleanly to [MIN_BYTES_PER_TOKEN, MAX_BYTES_PER_TOKEN].
+    cal.observe(100, 10_000);
+    assert_eq!(cal.bytes_per_token(), MIN_BYTES_PER_TOKEN);
+    cal.observe(1_000_000, 100);
+    assert_eq!(cal.bytes_per_token(), MAX_BYTES_PER_TOKEN);
+    assert_eq!(
+        TokenCalibrator::from_observed(f64::NAN).bytes_per_token(),
+        DEFAULT_BYTES_PER_TOKEN
+    );
+
+    // Model context windows map known families accurately with generic 200K fallback.
+    assert_eq!(
+        context_window_tokens_for(ProviderKind::Gemini, "gemini-4-hydrogen"),
+        GEMINI_LARGE_CONTEXT_WINDOW_TOKENS
+    );
+    assert_eq!(
+        context_window_tokens_for(ProviderKind::Gemini, "models/gemini-3.8-flash"),
+        GEMINI_LARGE_CONTEXT_WINDOW_TOKENS
+    );
+    assert_eq!(
+        context_window_tokens_for(ProviderKind::Openai, "gpt-6.1-sol"),
+        LARGE_CONTEXT_WINDOW_TOKENS
+    );
+    assert_eq!(
+        context_window_tokens_for(ProviderKind::Anthropic, "claude-opus-5-5"),
+        LARGE_CONTEXT_WINDOW_TOKENS
+    );
+    assert_eq!(
+        context_window_tokens_for(ProviderKind::Openai, "gpt-5.2"),
+        400_000
+    );
+    assert_eq!(
+        context_window_tokens_for(ProviderKind::Anthropic, "claude-opus-4-6"),
+        200_000
+    );
+    assert_eq!(
+        context_window_tokens_for(ProviderKind::Openai, "gpt-4o"),
+        128_000
+    );
+    assert_eq!(
+        context_window_tokens_for(ProviderKind::Ollama, "local-model"),
+        DEFAULT_CONTEXT_WINDOW_TOKENS
+    );
+    assert_eq!(
+        context_window_tokens_for(ProviderKind::Mock, "gemini-4-hydrogen"),
+        DEFAULT_CONTEXT_WINDOW_TOKENS
+    );
+
+    // Dense JSON (2.8 bytes/token) on Gemini 4 (1,048,576 window, 32,768 output)
+    // tightens the effective hard ceiling below a 4 MB transport ceiling so
+    // compaction triggers well before Gemini's 1M-token hard rejection.
+    let dense = TokenCalibrator::from_observed(2.8);
+    let policy = Policy {
+        compact_threshold_tokens: 400_000,
+        ..Policy::default()
+    };
+    let budget = ContextBudget::compute(
+        GEMINI_LARGE_CONTEXT_WINDOW_TOKENS,
+        32_768,
+        4_000_000,
+        &policy,
+        dense,
+        30_000,
+    )
+    .unwrap();
+    assert_eq!(budget.window_tokens, 1_048_576);
+    assert_eq!(budget.hard_token_limit, 1_048_576 - 32_768 - 104_857);
+    assert_eq!(budget.target_tokens, 400_000);
+    assert!(
+        budget.hard_total_bytes < 2_600_000,
+        "expected dense-JSON token ceiling < 2.6MB despite 4MB transport cap, got {}",
+        budget.hard_total_bytes
+    );
+    assert!(budget.soft_items_bytes < budget.hard_items_bytes);
+    assert!(dense.estimate_tokens(budget.hard_total_bytes) <= budget.hard_token_limit);
+
+    // Small explicit max_context_bytes (as used by tight local tests) remains respected.
+    let tight = ContextBudget::compute(
+        DEFAULT_CONTEXT_WINDOW_TOKENS,
+        8_192,
+        24_000,
+        &Policy::default(),
+        TokenCalibrator::default(),
+        4_000,
+    )
+    .unwrap();
+    assert_eq!(tight.hard_total_bytes, 24_000);
+    assert_eq!(tight.hard_items_bytes, 20_000);
+    assert_eq!(tight.soft_items_bytes, 20_000);
+}
+
+#[test]
+fn prepare_with_target_compacts_proactively_without_failing_within_hard_ceiling() {
+    let items = vec![
+        json!({"role":"user","content":"Process all items."}),
+        json!({"type":"function_call","call_id":"c1","name":"fetch","arguments":"{}"}),
+        json!({"type":"function_call_output","call_id":"c1","output":"OLD_RESULT ".repeat(600)}),
+        json!({"type":"function_call","call_id":"c2","name":"fetch","arguments":"{}"}),
+        json!({"type":"function_call_output","call_id":"c2","output":"FRESH_BATCH ".repeat(800)}),
+    ];
+    let original = items.clone();
+
+    // Soft target (6 KB) is smaller than the fresh batch (~9.6 KB), while the
+    // hard ceiling (16 KB) fits the fresh batch once c1 is compacted.
+    let view = prepare_with_target(&items, &Policy::default(), 6_000, 16_000, 0).unwrap();
+    assert_eq!(items, original);
+    assert!(
+        view.items[2]["output"]
+            .as_str()
+            .unwrap()
+            .contains("item 2, call_id=c1")
+    );
+    assert_eq!(
+        view.items[4], original[4],
+        "fresh batch remains verbatim even when larger than soft target"
+    );
+    let cp = view.checkpoint.as_ref().unwrap();
+    assert_eq!(cp["mid_turn_compacted_outputs"], 1);
+    assert_eq!(cp["mid_turn_compacted_items"], json!([2]));
+
+    // With auto_compact disabled, exceeding soft target while under hard ceiling still succeeds.
+    let disabled = Policy {
+        auto_compact: false,
+        ..Policy::default()
+    };
+    let uncompacted = prepare_with_target(&items, &disabled, 6_000, 32_000, 0).unwrap();
+    assert!(uncompacted.checkpoint.is_none());
+    assert_eq!(uncompacted.items, original);
+
+    // Exceeding the hard ceiling with auto_compact disabled still errors.
+    assert!(prepare_with_target(&items, &disabled, 6_000, 8_000, 0).is_err());
+
+    // Tiny earlier turns are not bloated into a larger archive note when already under hard ceiling.
+    let tiny = vec![
+        json!({"role":"user","content":"hi"}),
+        json!({"role":"assistant","content":"ok"}),
+        json!({"role":"user","content":"next"}),
+    ];
+    let kept = prepare_with_target(&tiny, &Policy::default(), 0, 16_000, 2).unwrap();
+    assert!(kept.checkpoint.is_none());
+    assert_eq!(kept.items, tiny);
 }

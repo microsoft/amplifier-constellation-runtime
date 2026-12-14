@@ -73,10 +73,20 @@ pub fn inspect(store: &Store) -> Result<Value> {
                 "tool_definitions_bytes",
                 "tool_definitions",
                 "context_limit_bytes",
+                "effective_context_limit_bytes",
+                "context_window_tokens",
+                "token_budget",
+                "compact_target_tokens",
+                "estimated_input_tokens",
             ] {
                 if v[k].is_u64() {
                     latest_context[k] = v[k].clone();
                 }
+            }
+            if let Some(bpt) = v["bytes_per_token"].as_f64()
+                && bpt.is_finite()
+            {
+                latest_context["bytes_per_token"] = json!(bpt);
             }
         }
         if kind == "model.finished" {
