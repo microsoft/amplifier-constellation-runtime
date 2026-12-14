@@ -353,8 +353,59 @@ impl Mode {
         serde_json::from_value(serde_json::json!(s)).context("Unknown session mode")
     }
 }
+pub const DEFAULT_CONTEXT_BYTES: usize = 768 * 1024;
+pub const LARGE_CONTEXT_BYTES: usize = 3_500_000;
+
+/// Default `limits.max_context_bytes` for a configured route. Models with
+/// 1M-token context windows default to ~3.5 MB; mock, local, smaller-window,
+/// or unrecognized routes keep the conservative 768 KiB default.
+pub fn default_context_bytes_for(kind: ProviderKind, model: &str) -> usize {
+    if kind == ProviderKind::Mock {
+        return DEFAULT_CONTEXT_BYTES;
+    }
+    let trimmed = model.trim();
+    let normalized = trimmed
+        .strip_prefix("models/")
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if is_large_context_model(&normalized) {
+        LARGE_CONTEXT_BYTES
+    } else {
+        DEFAULT_CONTEXT_BYTES
+    }
+}
+
+fn is_large_context_model(model: &str) -> bool {
+    if let Some(rest) = model.strip_prefix("gemini-") {
+        if rest.starts_with("2.5") {
+            return true;
+        }
+        return parse_leading_major(rest).is_some_and(|major| major >= 3);
+    }
+    if let Some(rest) = model.strip_prefix("gpt-") {
+        return parse_leading_major(rest).is_some_and(|major| major >= 6);
+    }
+    if let Some(rest) = model.strip_prefix("claude-") {
+        return rest
+            .split('-')
+            .find_map(parse_leading_major)
+            .is_some_and(|major| major >= 5);
+    }
+    false
+}
+
+fn parse_leading_major(segment: &str) -> Option<u32> {
+    let major = segment.split(['.', '-']).next()?;
+    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    major.parse::<u32>().ok()
+}
+
 impl Config {
     pub fn initial(workspace: PathBuf, name: String, model: String) -> Self {
+        let provider = Provider::preset(ProviderKind::Openai, model);
+        let max_context_bytes = default_context_bytes_for(provider.kind, &provider.model);
         Self {
             schema_version: 1,
             name,
@@ -364,13 +415,13 @@ impl Config {
             allow_client_system_prompt: false,
             session_roots: None,
             client_form_elicitation: false,
-            provider: Provider::preset(ProviderKind::Openai, model),
+            provider,
             model_options: vec![],
             limits: Limits {
                 max_model_calls: 0,
                 max_tool_calls: 0,
                 max_output_tokens: 8192,
-                max_context_bytes: 768 * 1024,
+                max_context_bytes,
                 turn_seconds: 0,
                 provider_idle_seconds: provider_idle_default(),
                 command_seconds: 60,

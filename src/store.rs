@@ -514,6 +514,8 @@ impl Store {
                 "{:x}",
                 Sha256::digest(json!([provider, prefix, data["settings_sha256"]]).to_string())
             )
+        } else if let Some(items) = data.get("mid_turn_compacted_items") {
+            format!("{:x}", Sha256::digest(json!([prefix, items]).to_string()))
         } else {
             prefix.to_owned()
         };

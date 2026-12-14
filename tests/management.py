@@ -103,4 +103,39 @@ class Tests(unittest.TestCase):
             if process.poll() is None:process.kill();process.wait()
             process.stdout.close();process.stderr.close()
 
+    def test_large_context_model_defaults_and_custom_budget_preservation(self):
+        # Fresh mock init starts at 768 KiB.
+        self.assertEqual(
+            json.loads(self.run_cli('config-inspect').stdout)['config']['limits']['max_context_bytes'],
+            768 * 1024,
+        )
+        # Switching to a 1M-token model upgrades the untouched default to 3.5 MB.
+        self.run_cli('configure-provider', '--provider', 'gemini', '--model', 'gemini-4-hydrogen')
+        inspected = json.loads(self.run_cli('config-inspect').stdout)
+        self.assertEqual(inspected['config']['limits']['max_context_bytes'], 3_500_000)
+
+        # Fresh init directly on a 1M-token model starts at 3.5 MB.
+        gemini_home = Path(self.temp.name) / 'gemini-state'
+        gemini_work = Path(self.temp.name) / 'gemini-work'
+        subprocess.run(
+            [str(BINARY), '--home', str(gemini_home), 'init', '--workspace', str(gemini_work),
+             '--provider', 'gemini', '--model', 'gemini-4-argon'],
+            capture_output=True, text=True, check=True,
+        )
+        gemini_cfg = json.loads((gemini_home / 'runtime.json').read_text())
+        self.assertEqual(gemini_cfg['limits']['max_context_bytes'], 3_500_000)
+
+        # Custom max_context_bytes is never overwritten by configure-provider.
+        expected = inspected['revision']
+        custom = inspected['config']
+        custom['limits']['max_context_bytes'] = 250_000
+        candidate = Path(self.temp.name) / 'custom-context.json'
+        candidate.write_text(json.dumps(custom))
+        self.run_cli('configure', candidate, '--expected-revision', expected)
+        self.run_cli('configure-provider', '--provider', 'gemini', '--model', 'gemini-3.8-flash')
+        self.assertEqual(
+            json.loads(self.run_cli('config-inspect').stdout)['config']['limits']['max_context_bytes'],
+            250_000,
+        )
+
 if __name__=='__main__':unittest.main(verbosity=2)

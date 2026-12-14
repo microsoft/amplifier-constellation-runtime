@@ -318,6 +318,10 @@ async fn main() -> Result<()> {
         private_dir(&workspace)?;
         let mut config = Config::initial(workspace, name, String::new());
         config.provider = provider.build()?;
+        config.limits.max_context_bytes = agent_runtime::config::default_context_bytes_for(
+            config.provider.kind,
+            &config.provider.model,
+        );
         config.validate(&home)?;
         private_write(
             &home.join("runtime.json"),
@@ -389,6 +393,12 @@ async fn main() -> Result<()> {
     let mut config: Config = serde_json::from_value(inspected["config"].clone())?;
     if let Command::ConfigureProvider { provider } = args.command {
         config.provider = provider.build()?;
+        if config.limits.max_context_bytes == agent_runtime::config::DEFAULT_CONTEXT_BYTES {
+            config.limits.max_context_bytes = agent_runtime::config::default_context_bytes_for(
+                config.provider.kind,
+                &config.provider.model,
+            );
+        }
         println!(
             "{}",
             agent_runtime::management::configure(

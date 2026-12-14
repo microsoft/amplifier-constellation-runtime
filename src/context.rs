@@ -1,5 +1,7 @@
-//! A bounded model view over an unchanged, recoverable transcript. Compaction
-//! only cuts at user-turn boundaries, never inside a native tool continuation.
+//! A bounded model view over an unchanged, recoverable transcript. Completed-turn
+//! compaction cuts at user-turn boundaries; when an active turn still exceeds the
+//! context budget, already-consumed earlier tool outputs in that turn can be
+//! projected to compact `session_history` pointers without altering saved history.
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -214,6 +216,35 @@ fn note(items: &[Value], end: usize, bytes: usize, digest: &str) -> String {
     format!("{header}{}", rows.concat())
 }
 
+fn is_model_output(item: &Value) -> bool {
+    item["role"] == "assistant"
+        || matches!(
+            item["type"].as_str(),
+            Some(
+                "provider_state"
+                    | "function_call"
+                    | "computer_call"
+                    | "reasoning"
+                    | "compaction"
+                    | "web_search_call"
+                    | "file_search_call"
+                    | "code_interpreter_call"
+                    | "image_generation_call"
+            )
+        )
+}
+
+fn strip_anthropic_thinking(items: &mut [Value]) {
+    for item in items {
+        if item["type"] == "provider_state"
+            && item["provider"] == "anthropic"
+            && let Some(content) = item["message"]["content"].as_array_mut()
+        {
+            content.retain(|b| b["type"] != "thinking" && b["type"] != "redacted_thinking");
+        }
+    }
+}
+
 pub fn prepare(
     items: &[Value],
     policy: &Policy,
@@ -248,47 +279,119 @@ pub fn prepare(
         .filter(|(i, v)| *i <= active_turn_start && v["role"] == "user")
         .map(|(i, _)| i)
         .collect();
-    if starts.len() < 2 {
-        if original_bytes > budget {
-            return Err(ActiveTurnCapacity {
-                available_bytes: budget,
-                required_bytes: original_bytes,
-            }
-            .into());
-        }
-        anyhow::bail!(
-            "The current turn exceeds its request byte limit; saved history is preserved."
-        );
-    }
-    let preferred = starts
-        .len()
-        .saturating_sub(policy.retain_recent_turns + 1)
-        .max(1);
     let mut required_bytes = original_bytes;
-    for &end in starts.iter().skip(preferred) {
-        let digest = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&original[..end])?)
-        );
-        let text = note(
-            items,
-            end,
-            policy.archive_note_bytes.min(budget / 4).max(768),
-            &digest,
-        );
-        let mut view = vec![json!({"role":"user","content":[{"type":"input_text","text":text}]})];
-        view.extend_from_slice(&items[end..]);
-        let compacted_bytes = crate::media::context_bytes(&view)?;
-        required_bytes = compacted_bytes;
-        if compacted_bytes <= budget && crate::media::request_fits(&view)? {
-            return Ok(View {
-                items: view,
-                checkpoint: Some(
-                    json!({"kind":"extractive","prefix_items":end,"prefix_sha256":digest,"original_context_bytes":original_bytes,"model_context_bytes":compacted_bytes,"archive_note":text,"full_history_preserved":true,"private_state_preserved_in_tail":true}),
-                ),
-            });
+    let (
+        mut base_view,
+        base_prefix_items,
+        base_prefix_digest,
+        base_archive_note,
+        active_view_start,
+    ) = if starts.len() >= 2 {
+        let preferred = starts
+            .len()
+            .saturating_sub(policy.retain_recent_turns + 1)
+            .max(1);
+        let mut last_attempt = None;
+        for &end in starts.iter().skip(preferred) {
+            let digest = format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&original[..end])?)
+            );
+            let text = note(
+                items,
+                end,
+                policy.archive_note_bytes.min(budget / 4).max(768),
+                &digest,
+            );
+            let mut view =
+                vec![json!({"role":"user","content":[{"type":"input_text","text":text}]})];
+            view.extend_from_slice(&items[end..]);
+            let compacted_bytes = crate::media::context_bytes(&view)?;
+            required_bytes = compacted_bytes;
+            if compacted_bytes <= budget && crate::media::request_fits(&view)? {
+                return Ok(View {
+                    items: view,
+                    checkpoint: Some(
+                        json!({"kind":"extractive","prefix_items":end,"prefix_sha256":digest,"original_context_bytes":original_bytes,"model_context_bytes":compacted_bytes,"archive_note":text,"full_history_preserved":true,"private_state_preserved_in_tail":true}),
+                    ),
+                });
+            }
+            last_attempt = Some((view, end, digest, text));
+        }
+        let (view, end, digest, text) =
+            last_attempt.expect("starts.len() >= 2 yields active_turn_start");
+        (view, end, digest, Some(text), 1)
+    } else {
+        let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&original[..0])?));
+        (items.to_vec(), 0, digest, None, active_turn_start)
+    };
+
+    // If the active turn still exceeds the budget after archiving all completed
+    // turns, compact older already-consumed `function_call_output` items within
+    // the active turn (oldest first) in the projected view only. The controlling
+    // user prompt, tool-call pairings, newest unconsumed tool-output batch, and
+    // saved canonical history remain untouched.
+    if let Some(rel_last_model) = base_view[active_view_start..]
+        .iter()
+        .rposition(is_model_output)
+    {
+        let eligible_end = active_view_start + rel_last_model;
+        let mut compacted_indices = Vec::new();
+        let mut first_compacted = None;
+        for view_idx in active_view_start..eligible_end {
+            if base_view[view_idx]["type"] != "function_call_output" {
+                continue;
+            }
+            let orig_index = active_turn_start + (view_idx - active_view_start);
+            let call_id = base_view[view_idx]["call_id"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_owned();
+            let orig_bytes = original[orig_index]["output"].as_str().map_or(0, str::len);
+            let current_output_bytes = base_view[view_idx]["output"].as_str().map_or(0, str::len);
+            let has_tool_images = base_view[view_idx]["_tool_images"]
+                .as_array()
+                .is_some_and(|images| !images.is_empty());
+            let stub = format!(
+                "[Compacted earlier tool output in this turn (item {orig_index}, call_id={call_id}, original {orig_bytes} bytes). Full output is preserved in session history; use session_history with start_item={orig_index} and include_tools=true to inspect it.]"
+            );
+            if current_output_bytes <= stub.len() && !has_tool_images {
+                continue;
+            }
+            base_view[view_idx]["output"] = json!(stub);
+            if has_tool_images {
+                base_view[view_idx]["_tool_images"] = json!([]);
+            }
+            compacted_indices.push(orig_index);
+            if first_compacted.is_none() {
+                first_compacted = Some(view_idx);
+                strip_anthropic_thinking(&mut base_view[view_idx + 1..]);
+            }
+            let compacted_bytes = crate::media::context_bytes(&base_view)?;
+            required_bytes = compacted_bytes;
+            if compacted_bytes <= budget && crate::media::request_fits(&base_view)? {
+                let mut checkpoint = json!({
+                    "kind": "extractive",
+                    "prefix_items": base_prefix_items,
+                    "prefix_sha256": base_prefix_digest,
+                    "original_context_bytes": original_bytes,
+                    "model_context_bytes": compacted_bytes,
+                    "mid_turn_compacted_outputs": compacted_indices.len(),
+                    "mid_turn_compacted_items": compacted_indices,
+                    "full_history_preserved": true,
+                    "private_state_preserved_in_tail": true,
+                });
+                if let Some(archive_note) = base_archive_note {
+                    checkpoint["archive_note"] = json!(archive_note);
+                }
+                return Ok(View {
+                    items: base_view,
+                    checkpoint: Some(checkpoint),
+                });
+            }
         }
     }
+
     if required_bytes > budget {
         return Err(ActiveTurnCapacity {
             available_bytes: budget,
