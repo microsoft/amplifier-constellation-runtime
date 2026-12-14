@@ -521,6 +521,18 @@ impl Store {
         let v=q.query_map([sid],|r| Ok(json!({"sequence":r.get::<_,i64>(0)?,"turn":r.get::<_,Option<String>>(1)?,"kind":r.get::<_,String>(2)?,"at":r.get::<_,String>(3)?,"data":serde_json::from_str::<Value>(&r.get::<_,String>(4)?).unwrap_or(Value::Null)})))?.collect::<Result<Vec<_>,_>>()?;
         Ok(json!(v))
     }
+    pub fn latest_bytes_per_token(&self, sid: &str) -> Result<Option<f64>> {
+        let db = self.db()?;
+        let mut q = db.prepare(
+            "SELECT json_extract(data,'$.bytes_per_token') FROM events WHERE session=?1 AND kind='model.finished' AND json_extract(data,'$.calibrated')=1 ORDER BY seq DESC LIMIT 1",
+        )?;
+        let mut rows = q.query([sid])?;
+        if let Some(row) = rows.next()? {
+            let value: Option<f64> = row.get(0)?;
+            return Ok(value.filter(|v| v.is_finite() && *v > 0.0));
+        }
+        Ok(None)
+    }
     pub fn checkpoint(&self, sid: &str, provider: &str, data: &Value) -> Result<bool> {
         let prefix = data["prefix_sha256"]
             .as_str()

@@ -94,7 +94,16 @@ impl Client {
         })?;
         let (tx, rx) = mpsc::channel(1);
         let max = provider.config.limits.max_model_calls;
-        let provider_context_limit = provider.config.limits.max_context_bytes;
+        let window_tokens = provider.context_window_tokens();
+        let hard_token_limit = window_tokens
+            .saturating_sub(provider.config.limits.max_output_tokens)
+            .saturating_sub(window_tokens / 10)
+            .max(4096);
+        let provider_context_limit = provider
+            .config
+            .limits
+            .max_context_bytes
+            .min(provider.calibrator().tokens_to_bytes(hard_token_limit));
         let idle = std::time::Duration::from_secs(provider.config.limits.provider_idle_seconds);
         let task = tokio::spawn(async move {
             let mut driver = Driver {

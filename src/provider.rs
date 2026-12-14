@@ -23,6 +23,7 @@ pub struct Provider {
     websocket: Option<websocket::Client>,
     compactions: usize,
     context_tokens: u64,
+    calibrator: crate::context::TokenCalibrator,
     pub(crate) boundary_inputs: Vec<crate::steering::Input>,
     /// Local observations produced since the last provider response. These are
     /// separate from the refreshed/compacted projection of earlier history.
@@ -81,12 +82,38 @@ impl Provider {
             websocket: None,
             compactions: 0,
             context_tokens: 0,
+            calibrator: crate::context::TokenCalibrator::default(),
             boundary_inputs: vec![],
             continuation_items: vec![],
         })
     }
     pub(crate) fn context_tokens(&self) -> u64 {
         self.context_tokens
+    }
+    pub(crate) fn context_window_tokens(&self) -> usize {
+        self.config.context_window_tokens()
+    }
+    pub(crate) fn calibrator(&self) -> crate::context::TokenCalibrator {
+        self.calibrator
+    }
+    pub(crate) fn set_calibrator(&mut self, calibrator: crate::context::TokenCalibrator) {
+        self.calibrator = calibrator;
+    }
+    pub(crate) fn observe_token_ratio(&mut self, sent_bytes: usize, input_tokens: u64) {
+        self.calibrator.observe(sent_bytes, input_tokens);
+    }
+    pub(crate) fn context_budget(
+        &self,
+        fixed_bytes: usize,
+    ) -> Result<crate::context::ContextBudget> {
+        crate::context::ContextBudget::compute(
+            self.context_window_tokens(),
+            self.config.limits.max_output_tokens,
+            self.config.limits.max_context_bytes,
+            &self.config.context,
+            self.calibrator,
+            fixed_bytes,
+        )
     }
     async fn headers(
         &self,

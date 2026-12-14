@@ -172,18 +172,26 @@ impl Provider {
         original: &[Value],
         instructions: &str,
         tools: &[Value],
-        scope: (&Store, &str, &str, usize),
+        scope: (&Store, &str, &str, usize, crate::context::ContextBudget),
         peer: &Peer,
         cancel: &CancellationToken,
     ) -> Result<View> {
-        let (store, sid, turn, active_turn_start) = scope;
-        let fixed = instructions.len() + serde_json::to_vec(tools)?.len();
-        let budget = self
-            .config
-            .limits
-            .max_context_bytes
-            .checked_sub(fixed)
-            .context("Instructions and tools exceed context budget")?;
+        let (store, sid, turn, active_turn_start, context_budget) = scope;
+        let budget = context_budget.hard_items_bytes;
+        let calibrator = self.calibrator();
+        let annotate_checkpoint = |checkpoint: &mut Value| {
+            let orig_bytes = checkpoint["original_context_bytes"].as_u64().unwrap_or(0) as usize;
+            let model_bytes = checkpoint["model_context_bytes"].as_u64().unwrap_or(0) as usize;
+            checkpoint["estimated_original_tokens"] = json!(
+                calibrator.estimate_tokens(orig_bytes.saturating_add(context_budget.fixed_bytes))
+            );
+            checkpoint["estimated_model_tokens"] = json!(
+                calibrator.estimate_tokens(model_bytes.saturating_add(context_budget.fixed_bytes))
+            );
+            checkpoint["token_budget"] = json!(context_budget.hard_token_limit);
+            checkpoint["compact_target_tokens"] = json!(context_budget.target_tokens);
+            checkpoint["bytes_per_token"] = json!(calibrator.rounded_bytes_per_token());
+        };
         // Input waiting at this boundary is sent with the request and saved
         // only once the provider completes it. It is never summary source.
         let pending: Vec<Value> = self
@@ -204,8 +212,16 @@ impl Provider {
             }
         };
         if !self.native_context() {
-            let mut view =
-                crate::context::prepare(original, &self.config.context, budget, active_turn_start)?;
+            let mut view = crate::context::prepare_with_target(
+                original,
+                &self.config.context,
+                context_budget.soft_items_bytes,
+                context_budget.hard_items_bytes,
+                active_turn_start,
+            )?;
+            if let Some(cp) = view.checkpoint.as_mut() {
+                annotate_checkpoint(cp);
+            }
             view.items = with_pending(view.items, &pending);
             bound(&mut view.items);
             return Ok(view);
@@ -227,8 +243,11 @@ impl Provider {
         let mut items = if source.native {
             source.view(&[])
         } else {
-            let view =
+            let mut view =
                 crate::context::prepare(original, &self.config.context, budget, active_turn_start)?;
+            if let Some(cp) = view.checkpoint.as_mut() {
+                annotate_checkpoint(cp);
+            }
             checkpoint = view.checkpoint;
             view.items
         };
@@ -241,8 +260,8 @@ impl Provider {
         let bytes = crate::media::context_bytes(&items)?;
         // A canonical window can retain large user messages. Recompacting the
         // same window on every new prompt adds latency without reclaiming it.
-        // Wait for bounded material growth, unless the hard byte limit requires
-        // another attempt. This is byte-pressure hysteresis, not token estimation.
+        // Wait for bounded material growth, unless the hard budget requires
+        // another attempt.
         let grew =
             compacted_bytes.is_none_or(|baseline| bytes > baseline.saturating_add(budget / 8));
         let due = bytes > budget
@@ -267,7 +286,9 @@ impl Provider {
             let id = format!("context-{}", crate::store::id());
             peer.compaction(sid, &id, "in_progress").await?;
             let started = std::time::Instant::now();
-            store.event(sid,Some(turn),"context.compaction.started",json!({"provider":self.config.provider.kind,"input_bytes":bytes,"observed_context_tokens":self.context_tokens,"attempt":self.compactions}))?;
+            let estimated_input_tokens =
+                calibrator.estimate_tokens(bytes.saturating_add(context_budget.fixed_bytes));
+            store.event(sid,Some(turn),"context.compaction.started",json!({"provider":self.config.provider.kind,"input_bytes":bytes,"observed_context_tokens":self.context_tokens,"estimated_input_tokens":estimated_input_tokens,"token_budget":context_budget.hard_token_limit,"bytes_per_token":calibrator.rounded_bytes_per_token(),"attempt":self.compactions}))?;
             let result = self.compact(instructions, &items, tools, cancel).await;
             peer.compaction(
                 sid,
@@ -298,7 +319,10 @@ impl Provider {
                 native: true,
             };
             self.context_tokens = 0;
-            store.event(sid,Some(turn),"context.compacted",json!({"kind":"provider_native","input_bytes":bytes,"model_context_bytes":serde_json::to_vec(&items)?.len(),"elapsed_ms":started.elapsed().as_millis(),"usage":usage,"full_history_preserved":true}))?;
+            let compacted_model_bytes = crate::media::context_bytes(&items)?;
+            let estimated_model_tokens = calibrator
+                .estimate_tokens(compacted_model_bytes.saturating_add(context_budget.fixed_bytes));
+            store.event(sid,Some(turn),"context.compacted",json!({"kind":"provider_native","input_bytes":bytes,"model_context_bytes":serde_json::to_vec(&items)?.len(),"estimated_original_tokens":estimated_input_tokens,"estimated_model_tokens":estimated_model_tokens,"token_budget":context_budget.hard_token_limit,"bytes_per_token":calibrator.rounded_bytes_per_token(),"elapsed_ms":started.elapsed().as_millis(),"usage":usage,"full_history_preserved":true}))?;
         }
         ensure!(
             crate::media::context_bytes(&items)? <= budget && crate::media::request_fits(&items)?,

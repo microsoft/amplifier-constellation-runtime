@@ -355,6 +355,66 @@ impl Mode {
 }
 pub const DEFAULT_CONTEXT_BYTES: usize = 768 * 1024;
 pub const LARGE_CONTEXT_BYTES: usize = 3_500_000;
+pub const DEFAULT_CONTEXT_WINDOW_TOKENS: usize = 200_000;
+pub const LARGE_CONTEXT_WINDOW_TOKENS: usize = 1_000_000;
+pub const GEMINI_LARGE_CONTEXT_WINDOW_TOKENS: usize = 1_048_576;
+
+/// Known context window in tokens for recognized provider/model families, or
+/// `None` for custom, local, deployment-aliased, mock, or unrecognized routes.
+pub fn known_context_window_tokens(kind: ProviderKind, model: &str) -> Option<usize> {
+    if kind == ProviderKind::Mock {
+        return None;
+    }
+    let trimmed = model.trim();
+    let normalized = trimmed
+        .strip_prefix("models/")
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if let Some(rest) = normalized.strip_prefix("gemini-") {
+        if rest.starts_with("2.5") || parse_leading_major(rest).is_some_and(|major| major >= 3) {
+            return Some(GEMINI_LARGE_CONTEXT_WINDOW_TOKENS);
+        }
+        return None;
+    }
+    if let Some(rest) = normalized.strip_prefix("gpt-") {
+        if rest.starts_with("4o") {
+            return Some(128_000);
+        }
+        if let Some(major) = parse_leading_major(rest) {
+            if major >= 6 {
+                return Some(LARGE_CONTEXT_WINDOW_TOKENS);
+            }
+            if major == 5 {
+                return Some(400_000);
+            }
+            if major == 4 {
+                if rest.starts_with("4.1") {
+                    return Some(LARGE_CONTEXT_WINDOW_TOKENS);
+                }
+                return Some(128_000);
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = normalized.strip_prefix("claude-") {
+        if let Some(major) = rest.split('-').find_map(parse_leading_major) {
+            if major >= 5 {
+                return Some(LARGE_CONTEXT_WINDOW_TOKENS);
+            }
+            if major >= 3 {
+                return Some(200_000);
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// Context window in tokens for a configured route, falling back to a generic
+/// default (`200_000` tokens) when the model family is unrecognized.
+pub fn context_window_tokens_for(kind: ProviderKind, model: &str) -> usize {
+    known_context_window_tokens(kind, model).unwrap_or(DEFAULT_CONTEXT_WINDOW_TOKENS)
+}
 
 /// Default `limits.max_context_bytes` for a configured route. Models with
 /// 1M-token context windows default to ~3.5 MB; mock, local, smaller-window,
@@ -403,6 +463,24 @@ fn parse_leading_major(segment: &str) -> Option<u32> {
 }
 
 impl Config {
+    /// Effective context window in tokens for this configuration. Recognized
+    /// model families use their declared window; unrecognized/custom deployment
+    /// routes start from the generic 200K fallback and honor an explicitly
+    /// higher owner-configured `context.compact_threshold_tokens`.
+    pub fn context_window_tokens(&self) -> usize {
+        match known_context_window_tokens(self.provider.kind, &self.provider.model) {
+            Some(window) => window,
+            None => {
+                let configured_floor = self
+                    .context
+                    .compact_threshold_tokens
+                    .saturating_add(self.limits.max_output_tokens)
+                    .saturating_add(self.context.compact_threshold_tokens / 8);
+                DEFAULT_CONTEXT_WINDOW_TOKENS.max(configured_floor)
+            }
+        }
+    }
+
     pub fn initial(workspace: PathBuf, name: String, model: String) -> Self {
         let provider = Provider::preset(ProviderKind::Openai, model);
         let max_context_bytes = default_context_bytes_for(provider.kind, &provider.model);

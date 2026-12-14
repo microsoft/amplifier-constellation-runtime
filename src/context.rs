@@ -2,10 +2,141 @@
 //! compaction cuts at user-turn boundaries; when an active turn still exceeds the
 //! context budget, already-consumed earlier tool outputs in that turn can be
 //! projected to compact `session_history` pointers without altering saved history.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+/// Conservative pre-calibration tokenization density (bytes per token). Safely
+/// accommodates dense JSON, UUIDs, base64 IDs, and code before the first
+/// provider response reports exact `input_tokens`.
+pub const DEFAULT_BYTES_PER_TOKEN: f64 = 3.0;
+pub const MIN_BYTES_PER_TOKEN: f64 = 1.5;
+pub const MAX_BYTES_PER_TOKEN: f64 = 4.5;
+
+/// Live bytes-per-token calibrator driven by provider-reported `input_tokens`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TokenCalibrator {
+    bytes_per_token: f64,
+    calibrated: bool,
+}
+
+impl Default for TokenCalibrator {
+    fn default() -> Self {
+        Self {
+            bytes_per_token: DEFAULT_BYTES_PER_TOKEN,
+            calibrated: false,
+        }
+    }
+}
+
+impl TokenCalibrator {
+    pub fn from_observed(bytes_per_token: f64) -> Self {
+        if bytes_per_token.is_finite() && bytes_per_token > 0.0 {
+            Self {
+                bytes_per_token: bytes_per_token.clamp(MIN_BYTES_PER_TOKEN, MAX_BYTES_PER_TOKEN),
+                calibrated: true,
+            }
+        } else {
+            Self::default()
+        }
+    }
+
+    pub fn bytes_per_token(&self) -> f64 {
+        self.bytes_per_token
+    }
+
+    pub fn rounded_bytes_per_token(&self) -> f64 {
+        (self.bytes_per_token * 1000.0).round() / 1000.0
+    }
+
+    pub fn is_calibrated(&self) -> bool {
+        self.calibrated
+    }
+
+    pub fn observe(&mut self, sent_bytes: usize, input_tokens: u64) {
+        if sent_bytes == 0 || input_tokens == 0 {
+            return;
+        }
+        let ratio = (sent_bytes as f64 / input_tokens as f64)
+            .clamp(MIN_BYTES_PER_TOKEN, MAX_BYTES_PER_TOKEN);
+        self.bytes_per_token = ratio;
+        self.calibrated = true;
+    }
+
+    pub fn estimate_tokens(&self, bytes: usize) -> usize {
+        if bytes == 0 {
+            return 0;
+        }
+        ((bytes as f64) / self.bytes_per_token).ceil() as usize
+    }
+
+    pub fn tokens_to_bytes(&self, tokens: usize) -> usize {
+        if tokens == 0 {
+            return 0;
+        }
+        ((tokens as f64) * self.bytes_per_token)
+            .floor()
+            .min(usize::MAX as f64) as usize
+    }
+}
+
+/// Token-driven context budget projected onto local byte accounting, bounded by
+/// both the model's context token window and `limits.max_context_bytes`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContextBudget {
+    /// Model's declared or fallback context window in tokens.
+    pub window_tokens: usize,
+    /// Hard input token ceiling (`window - max_output_tokens - 10% headroom`, min 4096).
+    pub hard_token_limit: usize,
+    /// Proactive compaction target in tokens (`min(compact_threshold_tokens, hard_token_limit)`).
+    pub target_tokens: usize,
+    /// Effective total request byte ceiling (`min(max_context_bytes, tokens_to_bytes(hard_token_limit))`).
+    pub hard_total_bytes: usize,
+    /// Fixed per-request overhead (instructions + serialized tool definitions).
+    pub fixed_bytes: usize,
+    /// Hard model-items byte ceiling (`hard_total_bytes - fixed_bytes`).
+    pub hard_items_bytes: usize,
+    /// Proactive compaction byte target for model items (`<= hard_items_bytes`).
+    pub soft_items_bytes: usize,
+    /// Calibrated or default bytes-per-token density used to derive byte bounds.
+    pub bytes_per_token: f64,
+}
+
+impl ContextBudget {
+    pub fn compute(
+        window_tokens: usize,
+        max_output_tokens: usize,
+        max_context_bytes: usize,
+        policy: &Policy,
+        calibrator: TokenCalibrator,
+        fixed_bytes: usize,
+    ) -> Result<Self> {
+        let hard_token_limit = window_tokens
+            .saturating_sub(max_output_tokens)
+            .saturating_sub(window_tokens / 10)
+            .max(4096);
+        let target_tokens = policy.compact_threshold_tokens.min(hard_token_limit);
+        let token_hard_bytes = calibrator.tokens_to_bytes(hard_token_limit);
+        let hard_total_bytes = max_context_bytes.min(token_hard_bytes);
+        let hard_items_bytes = hard_total_bytes
+            .checked_sub(fixed_bytes)
+            .context("Instructions and tools exceed context budget")?;
+        let token_soft_bytes = calibrator.tokens_to_bytes(target_tokens);
+        let soft_total_bytes = hard_total_bytes.min(token_soft_bytes);
+        let soft_items_bytes = soft_total_bytes.saturating_sub(fixed_bytes);
+        Ok(Self {
+            window_tokens,
+            hard_token_limit,
+            target_tokens,
+            hard_total_bytes,
+            fixed_bytes,
+            hard_items_bytes,
+            soft_items_bytes,
+            bytes_per_token: calibrator.bytes_per_token(),
+        })
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -245,10 +376,52 @@ fn strip_anthropic_thinking(items: &mut [Value]) {
     }
 }
 
+fn extractive_checkpoint(
+    prefix_items: usize,
+    prefix_sha256: &str,
+    original_context_bytes: usize,
+    model_context_bytes: usize,
+    archive_note: Option<String>,
+    mid_turn_compacted_items: &[usize],
+) -> Value {
+    let mut checkpoint = json!({
+        "kind": "extractive",
+        "prefix_items": prefix_items,
+        "prefix_sha256": prefix_sha256,
+        "original_context_bytes": original_context_bytes,
+        "model_context_bytes": model_context_bytes,
+        "full_history_preserved": true,
+        "private_state_preserved_in_tail": true,
+    });
+    if let Some(note) = archive_note {
+        checkpoint["archive_note"] = json!(note);
+    }
+    if !mid_turn_compacted_items.is_empty() {
+        checkpoint["mid_turn_compacted_outputs"] = json!(mid_turn_compacted_items.len());
+        checkpoint["mid_turn_compacted_items"] = json!(mid_turn_compacted_items);
+    }
+    checkpoint
+}
+
 pub fn prepare(
     items: &[Value],
     policy: &Policy,
     budget: usize,
+    active_turn_start: usize,
+) -> Result<View> {
+    prepare_with_target(items, policy, budget, budget, active_turn_start)
+}
+
+/// Prepare a bounded model view targeting `target_budget` (derived from
+/// `compact_threshold_tokens` and `hard_budget`) while never failing with
+/// `ActiveTurnCapacity` as long as the best compacted view still fits within
+/// `hard_budget` (derived from the model's context token window and
+/// `limits.max_context_bytes`).
+pub fn prepare_with_target(
+    items: &[Value],
+    policy: &Policy,
+    target_budget: usize,
+    hard_budget: usize,
     active_turn_start: usize,
 ) -> Result<View> {
     ensure!(
@@ -257,20 +430,28 @@ pub fn prepare(
             .is_some_and(|v| v["role"] == "user"),
         "Invalid active prompt boundary"
     );
+    let soft_budget = target_budget.min(hard_budget);
     let original = items;
     let projected = refreshed_view(original);
     let items = projected.as_slice();
     let original_bytes = crate::media::context_bytes(items)?;
-    if original_bytes <= budget && crate::media::request_fits(items)? {
+    let original_fits_request = crate::media::request_fits(items)?;
+    if original_bytes <= soft_budget && original_fits_request {
         return Ok(View {
             items: items.to_vec(),
             checkpoint: None,
         });
     }
-    ensure!(
-        policy.auto_compact,
-        "Session reached its context budget. Enable context.auto_compact or start a focused session; saved history is preserved."
-    );
+    if !policy.auto_compact {
+        ensure!(
+            original_bytes <= hard_budget && original_fits_request,
+            "Session reached its context budget. Enable context.auto_compact or start a focused session; saved history is preserved."
+        );
+        return Ok(View {
+            items: items.to_vec(),
+            checkpoint: None,
+        });
+    }
     let starts: Vec<_> = items
         .iter()
         .enumerate()
@@ -300,7 +481,7 @@ pub fn prepare(
             let text = note(
                 items,
                 end,
-                policy.archive_note_bytes.min(budget / 4).max(768),
+                policy.archive_note_bytes.min(hard_budget / 4).max(768),
                 &digest,
             );
             let mut view =
@@ -308,12 +489,17 @@ pub fn prepare(
             view.extend_from_slice(&items[end..]);
             let compacted_bytes = crate::media::context_bytes(&view)?;
             required_bytes = compacted_bytes;
-            if compacted_bytes <= budget && crate::media::request_fits(&view)? {
+            if compacted_bytes <= soft_budget && crate::media::request_fits(&view)? {
                 return Ok(View {
                     items: view,
-                    checkpoint: Some(
-                        json!({"kind":"extractive","prefix_items":end,"prefix_sha256":digest,"original_context_bytes":original_bytes,"model_context_bytes":compacted_bytes,"archive_note":text,"full_history_preserved":true,"private_state_preserved_in_tail":true}),
-                    ),
+                    checkpoint: Some(extractive_checkpoint(
+                        end,
+                        &digest,
+                        original_bytes,
+                        compacted_bytes,
+                        Some(text),
+                        &[],
+                    )),
                 });
             }
             last_attempt = Some((view, end, digest, text));
@@ -326,17 +512,17 @@ pub fn prepare(
         (items.to_vec(), 0, digest, None, active_turn_start)
     };
 
-    // If the active turn still exceeds the budget after archiving all completed
-    // turns, compact older already-consumed `function_call_output` items within
-    // the active turn (oldest first) in the projected view only. The controlling
-    // user prompt, tool-call pairings, newest unconsumed tool-output batch, and
-    // saved canonical history remain untouched.
+    // If the active turn still exceeds the target budget after archiving all
+    // completed turns, compact older already-consumed `function_call_output`
+    // items within the active turn (oldest first) in the projected view only.
+    // The controlling user prompt, tool-call pairings, newest unconsumed
+    // tool-output batch, and saved canonical history remain untouched.
+    let mut compacted_indices = Vec::new();
     if let Some(rel_last_model) = base_view[active_view_start..]
         .iter()
         .rposition(is_model_output)
     {
         let eligible_end = active_view_start + rel_last_model;
-        let mut compacted_indices = Vec::new();
         let mut first_compacted = None;
         for view_idx in active_view_start..eligible_end {
             if base_view[view_idx]["type"] != "function_call_output" {
@@ -369,32 +555,55 @@ pub fn prepare(
             }
             let compacted_bytes = crate::media::context_bytes(&base_view)?;
             required_bytes = compacted_bytes;
-            if compacted_bytes <= budget && crate::media::request_fits(&base_view)? {
-                let mut checkpoint = json!({
-                    "kind": "extractive",
-                    "prefix_items": base_prefix_items,
-                    "prefix_sha256": base_prefix_digest,
-                    "original_context_bytes": original_bytes,
-                    "model_context_bytes": compacted_bytes,
-                    "mid_turn_compacted_outputs": compacted_indices.len(),
-                    "mid_turn_compacted_items": compacted_indices,
-                    "full_history_preserved": true,
-                    "private_state_preserved_in_tail": true,
-                });
-                if let Some(archive_note) = base_archive_note {
-                    checkpoint["archive_note"] = json!(archive_note);
-                }
+            if compacted_bytes <= soft_budget && crate::media::request_fits(&base_view)? {
                 return Ok(View {
                     items: base_view,
-                    checkpoint: Some(checkpoint),
+                    checkpoint: Some(extractive_checkpoint(
+                        base_prefix_items,
+                        &base_prefix_digest,
+                        original_bytes,
+                        compacted_bytes,
+                        base_archive_note,
+                        &compacted_indices,
+                    )),
                 });
             }
         }
     }
 
-    if required_bytes > budget {
+    // When proactive compaction (`soft_budget < hard_budget`) could not fit the
+    // remaining active prompt/batch under `soft_budget`, still succeed if it
+    // fits within the hard context ceiling.
+    if required_bytes <= hard_budget && crate::media::request_fits(&base_view)? {
+        let did_compact = base_prefix_items > 0 || !compacted_indices.is_empty();
+        if did_compact
+            && (required_bytes < original_bytes
+                || original_bytes > hard_budget
+                || !original_fits_request)
+        {
+            return Ok(View {
+                items: base_view,
+                checkpoint: Some(extractive_checkpoint(
+                    base_prefix_items,
+                    &base_prefix_digest,
+                    original_bytes,
+                    required_bytes,
+                    base_archive_note,
+                    &compacted_indices,
+                )),
+            });
+        }
+        if original_bytes <= hard_budget && original_fits_request {
+            return Ok(View {
+                items: items.to_vec(),
+                checkpoint: None,
+            });
+        }
+    }
+
+    if required_bytes > hard_budget {
         return Err(ActiveTurnCapacity {
-            available_bytes: budget,
+            available_bytes: hard_budget,
             required_bytes,
         }
         .into());

@@ -292,6 +292,8 @@ class LimitsAndObservabilityTests(unittest.TestCase):
             and u["params"]["update"]["_meta"][RUNTIME_META]["phase"] == "completed"
         ]
         self.assertEqual(len(completed), 2)
+        self.assertEqual(completed[0]["size"], 1_048_576)
+        self.assertEqual(completed[1]["size"], 1_048_576)
         self.assertEqual(completed[0]["_meta"][RUNTIME_META]["provider"], "gemini")
         self.assertEqual(completed[0]["_meta"][RUNTIME_META]["model"], "gemini-4-hydrogen")
         self.assertEqual(completed[0]["_meta"][RUNTIME_META]["usage"]["reasoningTokens"], 15)
