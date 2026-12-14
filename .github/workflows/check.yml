@@ -95,6 +95,7 @@ jobs:
       - run: python tests/steering_pause.py
       - run: python tests/protocol.py
       - run: python tests/mcp_2026_07_28.py
+      - run: python tests/limits_and_observability.py
       - run: python tests/mcp_tls.py
       - run: python tests/images.py
       - run: python tests/providers.py
