@@ -308,12 +308,21 @@ struct ProviderIdentity<'a> {
 #[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
+    /// Optional owner-selected per-turn model-call limit. Zero means unlimited
+    /// (permits healthy work until completion, cancellation, or another explicit budget).
+    #[serde(default)]
+    #[schemars(extend("default" = 0))]
     pub max_model_calls: usize,
+    /// Optional owner-selected per-turn tool-call limit. Zero means unlimited
+    /// (permits healthy work until completion, cancellation, or another explicit budget).
+    #[serde(default)]
+    #[schemars(extend("default" = 0))]
     pub max_tool_calls: usize,
     pub max_output_tokens: usize,
     pub max_context_bytes: usize,
     /// Optional owner-selected whole-turn deadline. Zero permits healthy work
     /// until completion, cancellation or a request/tool budget.
+    #[schemars(extend("default" = 0))]
     pub turn_seconds: u64,
     /// Transport inactivity, independent of useful work duration.
     #[serde(default = "provider_idle_default")]
@@ -358,8 +367,8 @@ impl Config {
             provider: Provider::preset(ProviderKind::Openai, model),
             model_options: vec![],
             limits: Limits {
-                max_model_calls: 16,
-                max_tool_calls: 48,
+                max_model_calls: 0,
+                max_tool_calls: 0,
                 max_output_tokens: 8192,
                 max_context_bytes: 768 * 1024,
                 turn_seconds: 0,
@@ -607,11 +616,6 @@ impl Config {
             "token_limit_parameter applies only to the chat-completions and litellm providers"
         );
         ensure!(
-            (1..=100).contains(&self.limits.max_model_calls)
-                && (1..=300).contains(&self.limits.max_tool_calls),
-            "Invalid turn budget"
-        );
-        ensure!(
             (256..=65536).contains(&self.limits.max_output_tokens),
             "Invalid output token limit"
         );
@@ -764,5 +768,37 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn turn_call_limits_default_to_unlimited_zero_and_allow_explicit_positive_caps() {
+        let temp = tempfile::tempdir().unwrap();
+        let (home, work) = (temp.path().join("state"), temp.path().join("work"));
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        let mut config = Config::initial(work, "Fixture".into(), "gpt-6.1-sol".into());
+        assert_eq!(config.limits.max_model_calls, 0);
+        assert_eq!(config.limits.max_tool_calls, 0);
+        config.validate(&home).unwrap();
+
+        // Explicit positive caps above the old 100/300 ceilings remain valid.
+        config.limits.max_model_calls = 500;
+        config.limits.max_tool_calls = 2000;
+        config.validate(&home).unwrap();
+
+        // Omitting the optional call caps deserializes to unlimited (0).
+        let mut raw = serde_json::to_value(&config).unwrap();
+        raw["limits"]
+            .as_object_mut()
+            .unwrap()
+            .remove("max_model_calls");
+        raw["limits"]
+            .as_object_mut()
+            .unwrap()
+            .remove("max_tool_calls");
+        let restored: Config = serde_json::from_value(raw).unwrap();
+        assert_eq!(restored.limits.max_model_calls, 0);
+        assert_eq!(restored.limits.max_tool_calls, 0);
+        restored.validate(&home).unwrap();
     }
 }
