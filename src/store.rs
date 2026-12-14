@@ -243,8 +243,18 @@ impl Store {
         let selected = crate::model_selection::apply(config, &selection)?;
         let session = self.load(id)?;
         let model_changed = current.provider.model != selected.provider.model;
+        let active_window_start = crate::context::active_window_start(
+            &session.items,
+            &current.context,
+            current.limits.max_context_bytes,
+        );
         ensure!(
-            !model_changed || crate::model_selection::portable_history(&session.items),
+            !model_changed
+                || crate::model_selection::portable_history(
+                    current.provider.kind,
+                    &session.items,
+                    active_window_start
+                ),
             "This session contains private provider continuation, media or tool history. Keep its model or choose the new model in a new session; saved history is preserved"
         );
         // Validate the existing identity before allowing an explicit same-route
@@ -262,9 +272,17 @@ impl Store {
             )?;
         }
         tx.execute("INSERT INTO events(session,kind,at,data) VALUES(?1,'session.model_selected',?2,?3)",
-            params![id,now(),json!({"model":selection.model,"reasoning_effort":selection.reasoning_effort,"provider_route_changed":false}).to_string()])?;
+            params![id,now(),json!({"model":selection.model,"reasoning_effort":selection.reasoning_effort,"model_changed":model_changed,"provider_route_changed":false}).to_string()])?;
         tx.commit()?;
         Ok(selected)
+    }
+
+    pub fn has_model_switch(&self, id: &str) -> Result<bool> {
+        Ok(self.db()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE session=?1 AND kind='session.model_selected' AND json_extract(data,'$.model_changed')=1)",
+            [id],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn bind_configured_provider(

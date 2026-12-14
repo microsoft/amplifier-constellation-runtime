@@ -402,6 +402,45 @@ pub fn prepare(
     anyhow::bail!("The current turn exceeds its request byte limit; saved history is preserved.")
 }
 
+/// First item index that will remain verbatim in the next model view rather
+/// than being compacted into the text-only archive note. Returns 0 when the
+/// history fits within `budget` or `auto_compact` is disabled.
+pub fn active_window_start(items: &[Value], policy: &Policy, budget: usize) -> usize {
+    if !policy.auto_compact || items.is_empty() {
+        return 0;
+    }
+    let projected = refreshed_view(items);
+    let view_items = projected.as_slice();
+    let fits = crate::media::context_bytes(view_items).is_ok_and(|b| b <= budget)
+        && crate::media::request_fits(view_items).unwrap_or(false);
+    if fits {
+        return 0;
+    }
+    let starts: Vec<_> = view_items
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v["role"] == "user")
+        .map(|(i, _)| i)
+        .collect();
+    if starts.len() < 2 {
+        return 0;
+    }
+    let preferred = starts
+        .len()
+        .saturating_sub(policy.retain_recent_turns)
+        .max(1);
+    for &end in starts.iter().skip(preferred) {
+        let note_budget = policy.archive_note_bytes.min(budget / 4).max(768);
+        let tail_bytes = crate::media::context_bytes(&view_items[end..]).unwrap_or(usize::MAX);
+        if tail_bytes.saturating_add(note_budget) <= budget
+            && crate::media::request_fits(&view_items[end..]).unwrap_or(false)
+        {
+            return end;
+        }
+    }
+    *starts.last().unwrap_or(&0)
+}
+
 /// Optional ACP content-block extension. A producer declares a refreshed view
 /// and the historical request that must remain when a later view supersedes it.
 pub const SNAPSHOT_META: &str = "com.microsoft.amplifier.context-snapshot";

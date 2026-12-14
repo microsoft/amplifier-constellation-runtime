@@ -47,7 +47,15 @@ fn push(messages: &mut Vec<Value>, role: &str, field: &str, part: Value) {
     }
 }
 pub fn messages(kind: ProviderKind, items: &[Value]) -> Result<Vec<Value>> {
-    Ok(wire(kind, items)?.messages)
+    Ok(wire(kind, items, None, false)?.messages)
+}
+pub fn messages_for_model(
+    kind: ProviderKind,
+    active_model: &str,
+    model_switched: bool,
+    items: &[Value],
+) -> Result<Vec<Value>> {
+    Ok(wire(kind, items, Some(active_model), model_switched)?.messages)
 }
 
 /// Anthropic messages with the two cache breakpoints a refreshed snapshot
@@ -65,7 +73,7 @@ pub fn anthropic_cached(items: &[Value]) -> Result<Vec<Value>> {
         mut messages,
         snapshot_prompts,
         ..
-    } = wire(ProviderKind::Anthropic, items)?;
+    } = wire(ProviderKind::Anthropic, items, None, false)?;
     // Reasoning, signed provider blocks and empty text take no marker.
     let markable = |part: &Value| match part["type"].as_str() {
         Some("text") => part["text"].as_str().is_some_and(|s| !s.trim().is_empty()),
@@ -144,7 +152,7 @@ pub fn digest(value: &Value) -> String {
 pub fn anthropic_prefixes(settings: &str, items: &[Value]) -> Result<(Vec<String>, String)> {
     let Wire {
         messages, replies, ..
-    } = wire(ProviderKind::Anthropic, items)?;
+    } = wire(ProviderKind::Anthropic, items, None, false)?;
     // A reply's first block as an index into all blocks of the request.
     let mut before = Vec::with_capacity(messages.len() + 1);
     let mut blocks = 0;
@@ -216,7 +224,12 @@ struct Wire {
     snapshot_prompts: Vec<(usize, usize)>,
     replies: Vec<(usize, usize)>,
 }
-fn wire(kind: ProviderKind, items: &[Value]) -> Result<Wire> {
+fn wire(
+    kind: ProviderKind,
+    items: &[Value],
+    active_model: Option<&str>,
+    model_switched: bool,
+) -> Result<Wire> {
     let mut snapshot_prompts = vec![];
     let mut replies = vec![];
     // Where the next block of `role` will go.
@@ -256,7 +269,18 @@ fn wire(kind: ProviderKind, items: &[Value]) -> Result<Wire> {
                     push(&mut result, "model", "parts", part.clone());
                 }
             } else {
-                result.push(message.clone());
+                let mut msg = message.clone();
+                let foreign_model = active_model.is_some_and(|active| {
+                    item.get("_model")
+                        .and_then(Value::as_str)
+                        .map_or(model_switched, |m| m != active)
+                });
+                if foreign_model && let Some(obj) = msg.as_object_mut() {
+                    obj.remove("reasoning");
+                    obj.remove("reasoning_content");
+                    obj.remove("thinking");
+                }
+                result.push(msg);
             }
         } else if item["_provider_shadow"] == true {
             continue;
