@@ -25,8 +25,14 @@ class Handler(ResponsesWebSocketMixin, BaseHTTPRequestHandler):
         if case.get('stall'):
             case['started'].set();case['release'].wait(10)
         turn=len(case['requests']); tool=turn==1
-        if case.get('http_error'):
-            self.send_response(429);self.end_headers();self.wfile.write(b'fixture body includes private credential, never display');return
+        if case.get('http_error') and (case.get('fail_attempts') is None or turn <= case['fail_attempts']):
+            status=case['http_error'] if isinstance(case['http_error'],int) and not isinstance(case['http_error'],bool) else 401
+            self.send_response(status)
+            if case.get('retry_after') is not None:
+                self.send_header('Retry-After',str(case['retry_after']))
+            self.end_headers();self.wfile.write(b'fixture body includes private credential, never display');return
+        if case.get('fail_attempts'):
+            tool=(turn - case['fail_attempts']) == 1
         if case.get('refusal') and case.get('refuse_when',lambda sent:True)(body):
             raw=json.dumps(case['refusal']).encode();self.send_response(400);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw);return
         events=[]; reason='length' if case.get('length') else None
@@ -204,7 +210,25 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.prompt(c,s)['result']['stopReason'],'end_turn')
         self.assertEqual([body['model'] for _,body,_ in self.server.case['requests']],['claude-unlisted-fixture']*2)
     def test_http_error_does_not_retry_or_expose_response_body(self):
-        self.setup_kind('anthropic',http_error=True);c=self.client();s=c.call('session/new',{'cwd':str(self.work),'mcpServers':[]})['result']['sessionId'];r=self.prompt(c,s);self.assertIn('HTTP 429',r['error']['message']);self.assertNotIn('private credential',str(r));self.assertEqual(len(self.server.case['requests']),1)
+        self.setup_kind('anthropic',http_error=401);c=self.client();s=c.call('session/new',{'cwd':str(self.work),'mcpServers':[]})['result']['sessionId'];r=self.prompt(c,s);self.assertIn('HTTP 401',r['error']['message']);self.assertNotIn('private credential',str(r));self.assertEqual(len(self.server.case['requests']),1)
+    def test_transient_http_error_retries_and_never_exposes_response_body(self):
+        import sqlite3
+        self.setup_kind('gemini',http_error=503,retry_after='0',fail_attempts=2);c=self.client();s=c.call('session/new',{'cwd':str(self.work),'mcpServers':[]})['result']['sessionId']
+        r=self.prompt(c,s);self.assertEqual(r.get('result',{}).get('stopReason'),'end_turn',r)
+        self.assertEqual(len(self.server.case['requests']),4)
+        self.assertEqual((self.work/'provider-proof.txt').read_text(encoding='utf-8'),'verified café\n')
+        self.close(c);(self.work/'provider-proof.txt').unlink()
+
+        self.setup_kind('anthropic',http_error=429,retry_after='0');c=self.client();s=c.call('session/new',{'cwd':str(self.work),'mcpServers':[]})['result']['sessionId']
+        r=self.prompt(c,s);self.assertIn('HTTP 429',r['error']['message']);self.assertNotIn('private credential',str(r)+self.events());self.assertEqual(len(self.server.case['requests']),4)
+        db=sqlite3.connect(self.home/'history.sqlite3')
+        try:
+            failures=[json.loads(row[0]) for row in db.execute("SELECT data FROM events WHERE kind='model.failed'")]
+        finally:db.close()
+        self.assertEqual(failures[-1]['category'],'rate_limit')
+        self.assertEqual(failures[-1]['http_status'],429)
+        self.assertEqual(failures[-1]['attempts'],4)
+        self.assertIs(failures[-1]['retryable'],True)
     def events(self):
         import sqlite3
         db=sqlite3.connect(self.home/'history.sqlite3')

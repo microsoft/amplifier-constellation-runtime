@@ -26,6 +26,7 @@ pub fn inspect(store: &Store) -> Result<Value> {
     let mut latest_stop = Value::Null;
     let mut latest_rejection = Value::Null;
     let mut latest_capacity = Value::Null;
+    let mut latest_failure = Value::Null;
     let mut input = 0u64;
     let mut output = 0u64;
     let mut cached = 0u64;
@@ -55,6 +56,9 @@ pub fn inspect(store: &Store) -> Result<Value> {
             && latest_capacity.is_null()
         {
             latest_capacity = capacity_summary(kind, at, &v);
+        }
+        if kind == "model.failed" && latest_failure.is_null() {
+            latest_failure = failure_summary(at, &v);
         }
         if kind == "turn.rejected" && latest_rejection.is_null() {
             let known =
@@ -137,7 +141,67 @@ pub fn inspect(store: &Store) -> Result<Value> {
     let mut report = json!({"profile":"agent-runtime.observability/1","coverage":{"events_in_store":total,"sampled_events":rows.len(),"first_seq":rows.last().map(|r|r.0),"last_seq":rows.first().map(|r|r.0),"complete_store_window":total==rows.len() as i64},"counts":counts,"stop_reasons":reasons,"model_step_latency_ms":{"samples":latency.len(),"p50":percentile(50),"p95":percentile(95)},"reported_usage":{"measured_responses":measured,"input_tokens":(measured>0).then_some(input),"output_tokens":(output_samples>0).then_some(output),"cache_read_tokens":(cached_samples>0).then_some(cached),"cache_measured_responses":cached_samples,"cost":null},"latest_context":latest_context,"latest_stop":latest_stop,"notes":["Model steps are engine requests; provider-created responses are counted separately when observed. Usage updates are not request counts.","Usage is provider-reported. Compaction usage is separate in context.compacted events. Cache tokens are not a cost-savings percentage.","No source text, tool arguments, private reasoning or compaction state is included."]});
     report["latest_rejection"] = latest_rejection;
     report["latest_capacity"] = latest_capacity;
+    report["latest_failure"] = latest_failure;
     Ok(report)
+}
+
+fn failure_summary(at: &str, data: &Value) -> Value {
+    // Diagnostic labels come from closed vocabularies; never copy arbitrary provider text.
+    let stage = match data["stage"].as_str() {
+        Some("provider_request") => "provider_request",
+        Some("connect") => "connect",
+        Some("request") => "request",
+        Some("receive") => "receive",
+        Some("event") => "event",
+        Some("liveness") => "liveness",
+        Some("steering") => "steering",
+        _ => "unknown",
+    };
+    let category = match data["category"].as_str() {
+        Some("rate_limit") => "rate_limit",
+        Some("provider_unavailable") => "provider_unavailable",
+        Some("invalid_request") => "invalid_request",
+        Some("auth") => "auth",
+        Some("provider_or_transport") => "provider_or_transport",
+        Some("provider") => "provider",
+        Some("protocol") => "protocol",
+        Some("transport") => "transport",
+        Some("runtime_boundary") => "runtime_boundary",
+        Some("input_delivery") => "input_delivery",
+        _ => "unknown",
+    };
+    let code = match data["code"].as_str() {
+        Some("request_failed") => "request_failed",
+        Some("pending_context_capacity") => "pending_context_capacity",
+        Some("overlapping_response_requests") => "overlapping_response_requests",
+        Some("response_identity_mismatch") => "response_identity_mismatch",
+        Some("missing_steering_acknowledgment") => "missing_steering_acknowledgment",
+        Some("provider_reported_failure") => "provider_reported_failure",
+        Some("connection_closed") => "connection_closed",
+        Some("model_call_budget") => "model_call_budget",
+        Some("transport_idle") => "transport_idle",
+        Some("steering_rejected") => "steering_rejected",
+        _ => "unknown",
+    };
+    let mut summary = json!({
+        "at": at,
+        "stage": stage,
+        "category": category,
+        "code": code,
+    });
+    if let Some(status) = data["http_status"]
+        .as_u64()
+        .filter(|&s| (100..=599).contains(&s))
+    {
+        summary["http_status"] = json!(status);
+    }
+    if let Some(attempts) = data["attempts"].as_u64() {
+        summary["attempts"] = json!(attempts);
+    }
+    if let Some(retryable) = data["retryable"].as_bool() {
+        summary["retryable"] = json!(retryable);
+    }
+    summary
 }
 
 fn capacity_summary(kind: &str, at: &str, data: &Value) -> Value {
@@ -374,5 +438,55 @@ mod tests {
             capacity_summary("context.limit", "fixture time", &json!({}))["yield_blocker"],
             "unknown"
         );
+    }
+
+    #[test]
+    fn latest_failure_projects_safe_http_metadata_and_drops_private_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().into()).unwrap();
+        store
+            .event(
+                "PRIVATE_SESSION",
+                Some("PRIVATE_TURN"),
+                "model.failed",
+                json!({
+                    "stage": "provider_request",
+                    "category": "provider_unavailable",
+                    "code": "request_failed",
+                    "http_status": 503,
+                    "attempts": 4,
+                    "retryable": true,
+                    "body": "PRIVATE_BODY_CANARY",
+                }),
+            )
+            .unwrap();
+        let report = inspect(&store).unwrap();
+        assert!(!report.to_string().contains("PRIVATE"));
+        assert_eq!(report["counts"]["model.failed"], 1);
+        assert_eq!(report["latest_failure"]["stage"], "provider_request");
+        assert_eq!(report["latest_failure"]["category"], "provider_unavailable");
+        assert_eq!(report["latest_failure"]["code"], "request_failed");
+        assert_eq!(report["latest_failure"]["http_status"], 503);
+        assert_eq!(report["latest_failure"]["attempts"], 4);
+        assert_eq!(report["latest_failure"]["retryable"], true);
+
+        let sanitized = failure_summary(
+            "fixture time",
+            &json!({
+                "stage": "PRIVATE_STAGE",
+                "category": "PRIVATE_CATEGORY",
+                "code": "PRIVATE_CODE",
+                "http_status": 999,
+                "attempts": "PRIVATE",
+                "retryable": "PRIVATE",
+            }),
+        );
+        assert!(!sanitized.to_string().contains("PRIVATE"));
+        assert_eq!(sanitized["stage"], "unknown");
+        assert_eq!(sanitized["category"], "unknown");
+        assert_eq!(sanitized["code"], "unknown");
+        assert!(sanitized.get("http_status").is_none());
+        assert!(sanitized.get("attempts").is_none());
+        assert!(sanitized.get("retryable").is_none());
     }
 }

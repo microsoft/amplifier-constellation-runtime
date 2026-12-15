@@ -16,6 +16,96 @@ use serde_json::{Value, json};
 use stream::{Collector, Frames};
 use tokio_util::sync::CancellationToken;
 
+const MAX_HTTP_RETRIES: u32 = 3;
+const MAX_BACKOFF_SECS: u64 = 15;
+const MAX_RETRY_AFTER_SECS: u64 = 30;
+
+#[derive(Debug)]
+struct HttpRequestFailure {
+    message: String,
+    http_status: Option<u16>,
+    attempts: u32,
+    retryable: bool,
+}
+
+impl std::fmt::Display for HttpRequestFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HttpRequestFailure {}
+
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
+    if err.is_builder() || err.is_redirect() || err.is_decode() {
+        return false;
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(cause) = source {
+        if cause.downcast_ref::<rustls::Error>().is_some() {
+            return false;
+        }
+        source = cause.source();
+    }
+    err.is_connect() || err.is_timeout() || err.is_request()
+}
+
+fn parse_retry_after_seconds(value: &str) -> Option<u64> {
+    value.trim().parse::<u64>().ok()
+}
+
+fn retry_delay(attempt: u32, retry_after_header: Option<&str>) -> std::time::Duration {
+    if let Some(secs) = retry_after_header
+        .and_then(parse_retry_after_seconds)
+        .filter(|&secs| secs <= MAX_RETRY_AFTER_SECS)
+    {
+        return std::time::Duration::from_secs(secs);
+    }
+    let secs = 1u64
+        .checked_shl(attempt.saturating_sub(1).min(10))
+        .unwrap_or(MAX_BACKOFF_SECS)
+        .min(MAX_BACKOFF_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+fn failure_category(http_status: Option<u16>) -> &'static str {
+    match http_status {
+        Some(429) => "rate_limit",
+        Some(500..=599) => "provider_unavailable",
+        Some(400 | 422) => "invalid_request",
+        Some(401 | 403) => "auth",
+        _ => "provider_or_transport",
+    }
+}
+
+fn failure_event_data(err: &anyhow::Error) -> Value {
+    if let Some(failure) = err.downcast_ref::<HttpRequestFailure>() {
+        let mut data = json!({
+            "stage": "provider_request",
+            "category": failure_category(failure.http_status),
+            "code": "request_failed",
+            "attempts": failure.attempts,
+            "retryable": failure.retryable,
+        });
+        if let Some(status) = failure.http_status {
+            data["http_status"] = json!(status);
+        }
+        data
+    } else {
+        json!({
+            "stage": "provider_request",
+            "category": "provider_or_transport",
+            "code": "request_failed",
+            "attempts": 1,
+            "retryable": false,
+        })
+    }
+}
+
 pub struct Provider {
     client: reqwest::Client,
     config: Config,
@@ -443,11 +533,15 @@ impl Provider {
                 reply[history::FOLLOWS] = json!(request);
             }
         }
-        if result.is_err()
+        if let Err(err) = &result
             && (self.config.provider.kind != ProviderKind::Openai || self.websocket.is_none())
         {
-            let _ = inbox.store.event(&inbox.sid, Some(&inbox.turn), "model.failed",
-                json!({"stage":"provider_request","category":"provider_or_transport","code":"request_failed"}));
+            let _ = inbox.store.event(
+                &inbox.sid,
+                Some(&inbox.turn),
+                "model.failed",
+                failure_event_data(err),
+            );
         }
         if let Ok(response) = &mut result
             && !self.boundary_inputs.is_empty()
@@ -527,14 +621,15 @@ impl Provider {
                 .complete(body, std::mem::take(&mut self.continuation_items))
                 .await;
         }
-        let request = self.headers(self.client.post(url)).await?.json(&body);
+        let mut first_request = Some(
+            self.headers(self.client.post(url.clone()))
+                .await?
+                .json(&body),
+        );
         inbox.state(&self.boundary_inputs, "submitted", None)?;
-        let response = tokio::select! {_=cancel.cancelled()=>bail!("Cancelled"),r=request.send()=>r.context("Model endpoint could not be reached")?};
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let refusal = tokio::select! {_=cancel.cancelled()=>bail!("Cancelled"),v=rejection::Refusal::read(response)=>v};
-            bail!("{}", refusal.describe(p, status, &body));
-        }
+        let response = self
+            .send_with_retry(&url, &body, &mut first_request, cancel)
+            .await?;
         let mut bytes = response.bytes_stream();
         let mut frames = Frames::default();
         let mut collector = Collector::new(p.kind);
@@ -579,6 +674,91 @@ impl Provider {
         let mut response = collector.finish()?;
         messages.finish(&mut response);
         Ok(response)
+    }
+
+    async fn send_with_retry(
+        &self,
+        url: &reqwest::Url,
+        body: &Value,
+        first_request: &mut Option<reqwest::RequestBuilder>,
+        cancel: &CancellationToken,
+    ) -> Result<reqwest::Response> {
+        let p = &self.config.provider;
+        let max_attempts = MAX_HTTP_RETRIES + 1;
+        for attempt in 1..=max_attempts {
+            ensure!(!cancel.is_cancelled(), "Cancelled");
+            let request = match first_request.take() {
+                Some(req) => req,
+                None => self
+                    .headers(self.client.post(url.clone()))
+                    .await?
+                    .json(body),
+            };
+            let sent = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("Cancelled"),
+                r = request.send() => r,
+            };
+            match sent {
+                Ok(response) if response.status().is_success() => return Ok(response),
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let retryable = is_retryable_status(status);
+                    if retryable && attempt < max_attempts {
+                        let retry_after = response
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        drop(response);
+                        let delay = retry_delay(attempt, retry_after.as_deref());
+                        if !delay.is_zero() {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => bail!("Cancelled"),
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                        }
+                        continue;
+                    }
+                    let refusal = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => bail!("Cancelled"),
+                        v = rejection::Refusal::read(response) => v,
+                    };
+                    return Err(anyhow::Error::new(HttpRequestFailure {
+                        message: refusal.describe(p, status, body),
+                        http_status: Some(status),
+                        attempts: attempt,
+                        retryable,
+                    }));
+                }
+                Err(err) => {
+                    // Never replay unacknowledged mid-turn steering inputs after a
+                    // post-connect transport drop: the server may have received them.
+                    let retryable = is_retryable_transport_error(&err)
+                        && (self.boundary_inputs.is_empty() || err.is_connect());
+                    if retryable && attempt < max_attempts {
+                        let delay = retry_delay(attempt, None);
+                        if !delay.is_zero() {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => bail!("Cancelled"),
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                        }
+                        continue;
+                    }
+                    return Err(anyhow::Error::new(HttpRequestFailure {
+                        message: "Model endpoint could not be reached".into(),
+                        http_status: None,
+                        attempts: attempt,
+                        retryable,
+                    }));
+                }
+            }
+        }
+        unreachable!("retry loop always returns on the final attempt")
     }
 }
 
@@ -877,5 +1057,67 @@ mod tests {
             let (_, body) = provider.request("", &[], &[]).unwrap();
             assert_eq!(body["max_tool_calls"], 12);
         }
+    }
+
+    #[test]
+    fn retryable_status_classification_matches_transient_http_codes() {
+        for status in [429, 500, 502, 503, 504, 529] {
+            assert!(is_retryable_status(status), "status {status} should retry");
+        }
+        for status in [200, 400, 401, 403, 404, 413, 422] {
+            assert!(
+                !is_retryable_status(status),
+                "status {status} must not retry"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_delay_uses_exponential_backoff_and_bounded_retry_after() {
+        use std::time::Duration;
+        assert_eq!(retry_delay(1, None), Duration::from_secs(1));
+        assert_eq!(retry_delay(2, None), Duration::from_secs(2));
+        assert_eq!(retry_delay(3, None), Duration::from_secs(4));
+        assert_eq!(retry_delay(4, None), Duration::from_secs(8));
+        assert_eq!(retry_delay(5, None), Duration::from_secs(15));
+        assert_eq!(retry_delay(1, Some("0")), Duration::from_secs(0));
+        assert_eq!(retry_delay(1, Some(" 7 ")), Duration::from_secs(7));
+        assert_eq!(retry_delay(1, Some("30")), Duration::from_secs(30));
+        // Over-cap or non-integer Retry-After falls back to bounded exponential backoff.
+        assert_eq!(retry_delay(2, Some("31")), Duration::from_secs(2));
+        assert_eq!(retry_delay(2, Some("not-a-number")), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn failure_event_data_classifies_http_status_without_leaking_text() {
+        let err = anyhow::Error::new(HttpRequestFailure {
+            message: "PRIVATE_MESSAGE_CANARY".into(),
+            http_status: Some(503),
+            attempts: 4,
+            retryable: true,
+        });
+        let data = failure_event_data(&err);
+        assert_eq!(
+            data,
+            json!({
+                "stage": "provider_request",
+                "category": "provider_unavailable",
+                "code": "request_failed",
+                "http_status": 503,
+                "attempts": 4,
+                "retryable": true,
+            })
+        );
+        assert!(!data.to_string().contains("PRIVATE_MESSAGE_CANARY"));
+
+        assert_eq!(failure_category(Some(429)), "rate_limit");
+        assert_eq!(failure_category(Some(500)), "provider_unavailable");
+        assert_eq!(failure_category(Some(529)), "provider_unavailable");
+        assert_eq!(failure_category(Some(400)), "invalid_request");
+        assert_eq!(failure_category(Some(422)), "invalid_request");
+        assert_eq!(failure_category(Some(401)), "auth");
+        assert_eq!(failure_category(Some(403)), "auth");
+        assert_eq!(failure_category(Some(404)), "provider_or_transport");
+        assert_eq!(failure_category(None), "provider_or_transport");
     }
 }
