@@ -28,6 +28,7 @@ pub(crate) mod tool_identity;
 pub(crate) mod tool_schema;
 pub mod tools;
 pub mod watches;
+mod worker;
 
 #[cfg(windows)]
 pub mod windows_command;

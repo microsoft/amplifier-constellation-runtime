@@ -292,7 +292,10 @@ impl Provider {
                 }
                 if p.kind != ProviderKind::Vllm {
                     b["include"] = json!(["reasoning.encrypted_content"]);
-                    b["parallel_tool_calls"] = json!(false);
+                    // Workers are the explicit concurrent primitive. Other
+                    // tools still execute sequentially in the parent engine.
+                    b["parallel_tool_calls"] =
+                        json!(tools.iter().any(|tool| tool["name"] == "spawn_worker"));
                 }
                 // Responses currently rejects response.steer when automatic
                 // compaction is enabled. Use /compact at a settled boundary.

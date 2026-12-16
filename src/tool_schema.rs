@@ -64,7 +64,7 @@ fn check_schema(schema: &Value) -> Result<()> {
                 value.as_f64().is_some_and(f64::is_finite),
                 "Invalid built-in numeric bound"
             ),
-            "minItems" | "maxItems" => {
+            "minItems" | "maxItems" | "minLength" | "maxLength" => {
                 ensure!(value.as_u64().is_some(), "Invalid built-in array bound")
             }
             // These annotate the schema and impose no argument restriction.
@@ -166,6 +166,15 @@ fn validate(schema: &Value, value: &Value) -> Result<()> {
                 number <= maximum,
                 "Built-in tool argument exceeds its maximum"
             );
+        }
+    }
+    if let Some(text) = value.as_str() {
+        let count = text.chars().count() as u64;
+        if let Some(minimum) = schema.get("minLength").and_then(Value::as_u64) {
+            ensure!(count >= minimum, "Built-in tool string is too short");
+        }
+        if let Some(maximum) = schema.get("maxLength").and_then(Value::as_u64) {
+            ensure!(count <= maximum, "Built-in tool string is too long");
         }
     }
     Ok(())

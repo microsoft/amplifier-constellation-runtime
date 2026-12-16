@@ -41,8 +41,34 @@ unbound legacy configuration before pinning. Existing ACP processes retain their
 captured installation configuration; reconnect to use a changed one. This is
 separate from durable per-session choices resolved at turn admission.
 
-Local and MCP function calls execute sequentially within one model/tool loop.
+Ordinary local and MCP function calls execute sequentially within one model/tool loop.
 Before a tool effect, the function call is persisted. The actual returned result is then persisted. Recovery supplies an explicit unknown-outcome result for unmatched calls; it never executes the old call again. Session mutation and tool execution are protected by an installation-local lock file per session. Multiple independent sessions can run concurrently within configured process capacity.
+
+The top-level `spawn_worker` tool runs bounded ephemeral sub-turns against the
+same configured model route. A task is required (1–16,000 characters); optional
+`label` (1–80 characters), `mode` (`read_only` by default), and `max_steps`
+(1–12, default 6) scope each worker. Read-only and ask-mode parents clamp any
+workspace request to read-only; only workspace-mode parents can grant workspace
+writes and sandboxed commands. Workers retain the parent's active filesystem
+roots and command boundary, not additional installation grants.
+
+Worker tool lists allow only clock, workspace list/read/image inspection and,
+in workspace mode, write/run when platform isolation is available. They inherit
+no MCP connections, hosted provider tools, client callbacks, attachments, session
+history or recursive spawning. Worker model/tool transcripts and provider
+bookkeeping remain in memory; the parent saves only the spawn call and bounded
+JSON receipt (`label`, effective `mode`, `clamped`, `status`, `steps_used`,
+`summary`, `usage`, `truncated`). Status distinguishes completed, max_steps,
+cancelled and failed; a worker report is not independent verification.
+
+Same-response workers form a batch with at most four active workers before other
+tool calls in that response. Do not mix dependent actions in a batch; workspace
+workers share granted files, so partition write ownership. Parent tool-call limits
+bound worker admission, and an explicit model-call limit also caps each worker.
+Parent cancellation/deadline cancels child tokens and drops in-flight commands;
+the engine allows up to one second to save local cancellation receipts before
+falling back to interrupted-call recovery. No worker is a durable background job,
+and cancellation does not roll back partial workspace changes.
 
 File operations use a directory capability rooted in the workspace. Parent traversal, symlink escape, writes through hard links, non-regular file access, and oversized reads/writes are rejected. Linux commands run in bubblewrap with a bounded workspace and system binaries, separate process group, owner-controlled networking (disabled by default), and a clean environment. Command cancellation terminates the group. There is no unrestricted fallback.
 
