@@ -163,6 +163,7 @@ struct TurnStats {
     model_calls: usize,
     tool_calls: usize,
     usage: NormalizedUsage,
+    workers_running: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub struct Turn<'a> {
@@ -318,11 +319,24 @@ impl Turn<'_> {
             }
         };
         let mut stats = TurnStats::default();
-        let mut result = tokio::select! {
-            biased;
-            _=token.cancelled()=>Ok("cancelled"),
-            _=deadline=>{token.cancel();Ok("turn_deadline")},
-            r=self.execute(&turn, active_turn_start, &mut stats)=>r,
+        let workers_running = stats.workers_running.clone();
+        let mut result = {
+            let execution = self.execute(&turn, active_turn_start, &mut stats);
+            tokio::pin!(execution);
+            let (result, drain) = tokio::select! {
+                biased;
+                _=token.cancelled()=>(Ok("cancelled"), true),
+                _=deadline=>{token.cancel();(Ok("turn_deadline"), true)},
+                r=&mut execution=>(r, false),
+            };
+            if drain && workers_running.load(std::sync::atomic::Ordering::SeqCst) {
+                // Worker children stop immediately through the token. Give their
+                // local receipt drain a bounded opportunity before generic
+                // interrupted-tool recovery; never wait for an unresponsive tool.
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(1), &mut execution).await;
+            }
+            result
         };
         let capacity_stop = matches!(result, Ok("active_turn_context_capacity"));
         for report in self.mcp.cancel_pending().await {
@@ -404,6 +418,7 @@ impl Turn<'_> {
             )?;
         }
         let mut definitions = tools::definitions_for_config(self.config);
+        definitions.push(crate::worker::definition());
         if self.config.client_form_elicitation {
             definitions.push(crate::elicitation::definition());
         }
@@ -452,6 +467,7 @@ impl Turn<'_> {
         // MCP tools come from a map. Stable ordering keeps an unchanged tool
         // prefix cacheable across connections and process restarts.
         definitions.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        let workers_enabled = definitions.iter().any(|d| d["name"] == "spawn_worker");
         let session_instructions = format!(
             "{}\nCurrent session filesystem roots: {}\nUnavailable optional integrations (do not invent access; continue unrelated work with available tools): {}",
             self.config.instructions,
@@ -479,6 +495,9 @@ impl Turn<'_> {
         let mut provider_continuation_only = false;
         let mut continuation_start = self.session.items.len();
         for call_index in 0usize.. {
+            if self.cancel.is_cancelled() {
+                return Ok("cancelled");
+            }
             if self.config.limits.max_model_calls > 0
                 && call_index >= self.config.limits.max_model_calls
             {
@@ -852,18 +871,42 @@ impl Turn<'_> {
                 }
                 return Ok("end_turn");
             }
-            for call in calls {
-                if self.config.limits.max_tool_calls > 0
-                    && stats.tool_calls >= self.config.limits.max_tool_calls
-                {
-                    return Ok("tool_call_budget");
-                }
-                stats.tool_calls += 1;
+            let admitted = if self.config.limits.max_tool_calls == 0 {
+                calls.len()
+            } else {
+                calls.len().min(
+                    self.config
+                        .limits
+                        .max_tool_calls
+                        .saturating_sub(stats.tool_calls),
+                )
+            };
+            // Preflight identities before the concurrent batch starts effects.
+            for call in &calls[..admitted] {
                 let call_id = call["call_id"].as_str().context("Tool call has no ID")?;
                 ensure!(
                     used_calls.insert(call_id.to_owned()),
                     "Provider repeated a tool call ID; execution stopped"
                 );
+            }
+            if workers_enabled {
+                tool_results_known &= self.run_workers(turn, &calls[..admitted], stats).await?;
+            }
+            if self.cancel.is_cancelled() {
+                return Ok("cancelled");
+            }
+            for call in &calls[..admitted] {
+                if workers_enabled
+                    && call["type"] == "function_call"
+                    && call["name"] == "spawn_worker"
+                {
+                    continue;
+                }
+                if self.cancel.is_cancelled() {
+                    return Ok("cancelled");
+                }
+                stats.tool_calls += 1;
+                let call_id = call["call_id"].as_str().context("Tool call has no ID")?;
                 if call["type"] == "computer_call" {
                     let computer = self
                         .config
@@ -875,7 +918,7 @@ impl Turn<'_> {
                     let alias = computer_binding
                         .as_ref()
                         .context("Computer environment is unavailable")?;
-                    let args = computer.arguments(&call)?;
+                    let args = computer.arguments(call)?;
                     let input = json!({"environment":computer.mcp_server,"tool":computer.mcp_tool,"actions":args["actions"],"pending_safety_checks":call["pending_safety_checks"]});
                     // The native computer operation has additional safety
                     // semantics; it is not an ordinary MCP tool approval.
@@ -1243,8 +1286,109 @@ impl Turn<'_> {
                 }
                 self.peer.update(&self.session.id,json!({"sessionUpdate":"tool_call_update","toolCallId":call_id,"status":if success{"completed"}else{"failed"},"content":blocks})).await?;
             }
+            if admitted < calls.len() {
+                return Ok("tool_call_budget");
+            }
         }
         Ok("max_turn_requests")
+    }
+
+    async fn run_workers(
+        &mut self,
+        turn: &str,
+        calls: &[Value],
+        stats: &mut TurnStats,
+    ) -> Result<bool> {
+        use futures_util::{StreamExt, stream};
+        let mut workers = Vec::new();
+        for call in calls
+            .iter()
+            .filter(|c| c["type"] == "function_call" && c["name"] == "spawn_worker")
+        {
+            let id = call["call_id"]
+                .as_str()
+                .context("Tool call has no ID")?
+                .to_owned();
+            let args = call["arguments"]
+                .as_str()
+                .filter(|a| a.len() <= 1024 * 1024)
+                .context("Worker arguments missing or oversized")
+                .and_then(|a| serde_json::from_str::<Value>(a).context("Invalid worker arguments"));
+            let input = args.as_ref().ok().cloned().unwrap_or(Value::Null);
+            let mutating = self.session.mode == Mode::Workspace && input["mode"] == "workspace";
+            let tool_call = crate::tool_identity::Identity::Builtin("spawn_worker").call(
+                &id,
+                "spawn worker",
+                "other",
+                &input,
+            );
+            self.peer
+                .announce_tool(&self.session.id, &tool_call)
+                .await?;
+            self.store.event(
+                &self.session.id,
+                Some(turn),
+                "tool.intent",
+                json!({"call_id":id,"name":"spawn_worker","mutating":mutating}),
+            )?;
+            workers.push((id, args));
+        }
+        let config = self.config;
+        let cwd = &self.session.cwd;
+        let mode = self.session.mode;
+        let cancel = &self.cancel;
+        stats
+            .workers_running
+            .store(!workers.is_empty(), std::sync::atomic::Ordering::SeqCst);
+        let mut outcomes_known = true;
+        // Futures are scoped, not detached tasks. Dropping the parent drops every
+        // worker and its process/provider guards, including unstarted children.
+        let mut pending = stream::iter(workers)
+            .map(|(id, args)| async move {
+                let result = match args {
+                    Ok(args) => {
+                        crate::worker::run(config, cwd, mode, &args, cancel.child_token()).await
+                    }
+                    Err(error) => Err(error),
+                };
+                (id, result)
+            })
+            .buffer_unordered(4);
+        while let Some((id, result)) = pending.next().await {
+            stats.tool_calls += 1;
+            let success = result.as_ref().is_ok_and(|v| v["status"] == "completed");
+            let result = result.unwrap_or_else(|error| json!({"error":error.to_string()}));
+            outcomes_known &= result["status"] != "failed" && result["status"] != "cancelled";
+            stats
+                .usage
+                .add(&NormalizedUsage::from_provider(&result["usage"]));
+            let output = result.to_string();
+            self.session
+                .items
+                .push(json!({"type":"function_call_output","call_id":id,"output":output}));
+            self.store.save(&self.session)?;
+            self.store.event(
+                &self.session.id,
+                Some(turn),
+                "tool.finished",
+                json!({"call_id":id,"name":"spawn_worker","success":success}),
+            )?;
+            self.peer
+                .update(
+                    &self.session.id,
+                    json!({
+                        "sessionUpdate":"tool_call_update","toolCallId":id,
+                        "status":if success {"completed"} else {"failed"},
+                        "rawOutput":result,
+                        "content":[{"type":"content","content":{"type":"text","text":output}}]
+                    }),
+                )
+                .await?;
+        }
+        stats
+            .workers_running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        Ok(outcomes_known)
     }
 }
 pub fn recover_pending_tools(items: &mut Vec<Value>) {

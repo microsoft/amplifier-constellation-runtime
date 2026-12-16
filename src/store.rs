@@ -43,6 +43,13 @@ impl Store {
         private_dir(&home)?;
         private_dir(&home.join("locks"))?;
         let connection = Connection::open(home.join("history.sqlite3"))?;
+        Self::initialize(home, connection)
+    }
+    /// Provider bookkeeping for ephemeral workers, never a history file or lock.
+    pub(crate) fn in_memory() -> Result<Self> {
+        Self::initialize(PathBuf::new(), Connection::open_in_memory()?)
+    }
+    fn initialize(home: PathBuf, connection: Connection) -> Result<Self> {
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         let s = Self {
             home,

@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub struct Peer {
-    wire: amplifier_acp_connection::Sender,
+    wire: Option<amplifier_acp_connection::Sender>,
     pub compaction_supported: Arc<AtomicBool>,
     pub message_completion_supported: Arc<AtomicBool>,
     pub instance_approval_policy: Arc<AtomicBool>,
@@ -19,14 +19,26 @@ pub struct Peer {
 impl Peer {
     pub fn new(wire: amplifier_acp_connection::Sender) -> Self {
         Self {
-            wire,
+            wire: Some(wire),
+            compaction_supported: Arc::new(AtomicBool::new(false)),
+            message_completion_supported: Arc::new(AtomicBool::new(false)),
+            instance_approval_policy: Arc::new(AtomicBool::new(false)),
+        }
+    }
+    /// Workers return one receipt to their caller, not streamed ACP messages.
+    pub(crate) fn silent() -> Self {
+        Self {
+            wire: None,
             compaction_supported: Arc::new(AtomicBool::new(false)),
             message_completion_supported: Arc::new(AtomicBool::new(false)),
             instance_approval_policy: Arc::new(AtomicBool::new(false)),
         }
     }
     pub async fn send(&self, value: Value) -> Result<()> {
-        self.wire.send(value)
+        if let Some(wire) = &self.wire {
+            wire.send(value)?;
+        }
+        Ok(())
     }
     pub async fn compaction(&self, sid: &str, id: &str, status: &str) -> Result<()> {
         self.compaction_with_summary(sid, id, status, None).await
@@ -65,11 +77,15 @@ impl Peer {
         params: Value,
         cancel: &CancellationToken,
     ) -> Result<Value> {
+        let wire = self
+            .wire
+            .as_ref()
+            .context("Ephemeral workers cannot call an ACP client")?;
         // The SDK owns correlation and sends request cancellation when the
         // waiting future is dropped, including cancellation of its parent turn.
         tokio::select! {
             _ = cancel.cancelled() => bail!("Cancelled"),
-            result = tokio::time::timeout(Duration::from_secs(180), self.wire.call(method,params)) =>
+            result = tokio::time::timeout(Duration::from_secs(180), wire.call(method,params)) =>
                 result.context("Client request expired")?.context("Client declined or disconnected"),
         }
     }
