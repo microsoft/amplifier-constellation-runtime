@@ -70,18 +70,21 @@ and `authorityLifetime:"request"`. Instance may offer its own revocable
 “Always allow this” rule and answer each matching current request with that
 request's existing Allow once option. Runtime never stores or reuses a grant.
 
-The initial matching scope is deliberately exact: the resolved tool and input
-schema, exact arguments (including written content or command arguments),
-working folder, current granted roots, permission mode and execution limits.
-File aliases resolve through the existing resource path resolver. Saving
-`artifact:"latest"` binds the actual saved artifact bytes, not the word
-“latest”. Changing those bytes asks again. A current MCP connection binds the
-actual URL and effective headers, configured extra TLS trust and negotiated MCP
-protocol, or the actual stdio command, arguments, explicit environment and
-working folder. The key binds the original MCP tool name and schema; server
-labels, registry aliases and display prose do not define authority. Native
-computer requests additionally bind their configured environment and exact
-actions and safety checks. To identify a rule when reviewing or revoking it, the
+For built-in workspace and computer tools, the matching scope is exact: the
+resolved tool and input schema, exact arguments (including written content or
+command arguments), working folder, current granted roots, permission mode and
+execution limits. File aliases resolve through the existing resource path
+resolver. Saving `artifact:"latest"` binds the actual saved artifact bytes, not
+the word “latest”. Changing those bytes asks again. For MCP tools, a remembered
+rule is tool-wide (`argumentScope:"any"`): it matches any call to that
+registered MCP tool with any arguments, while still pinning the actual
+configured connection (URL, effective headers, extra TLS trust and negotiated
+MCP protocol, or stdio command, arguments, explicit environment and working
+folder), the original MCP tool name, input schema, `readOnlyHint`, and current
+workspace policy/mode. Server labels, registry aliases, tool descriptions and
+display prose do not define authority, and remote server behavior changes are
+not detectable from static metadata alone. Native computer requests additionally
+bind their configured environment and exact actions and safety checks. To identify a rule when reviewing or revoking it, the
 description includes only a bounded relative target path, command executable
 basename or registered MCP tool name. It omits absolute workspace paths,
 written content, command arguments, endpoints and credentials. Descriptions

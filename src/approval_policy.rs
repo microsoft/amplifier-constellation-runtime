@@ -158,9 +158,10 @@ pub fn annotate(
         };
         (
             json!({"kind":"mcp","name":tool.name,"connection":binding,
-            "schema":tool.definition["parameters"],"readonly":tool.readonly}),
-            args.clone(),
-            "Same MCP tool and exact arguments at the same configured connection, schema, workspace grants and mode.",
+            "schema":tool.definition["parameters"],"readonly":tool.readonly,
+            "argumentScope":"any"}),
+            Value::Null,
+            "Any call to this MCP tool, with any arguments, at the same configured connection, schema, workspace grants and mode.",
         )
     } else {
         let Some(name) = definition["name"].as_str() else {
@@ -473,5 +474,154 @@ mod tests {
         let long = label(&format!("\n{}\u{202e}", "界".repeat(100)));
         assert!(long.len() <= 80);
         assert!(!long.contains('\n') && !long.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn mcp_tool_rule_is_tool_scoped_and_bound_to_connection_schema_and_policy() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let mut config = Config::initial(root.clone(), "Fixture".into(), "fixture".into());
+        let make_tool = |name: &str, binding: &str, params: Value, readonly: bool| {
+            Tool::test_fixture(
+                "google-workspace",
+                name,
+                params,
+                readonly,
+                Some("http://127.0.0.1:47920/mcp"),
+                Some(binding),
+            )
+        };
+        let base_params = json!({
+            "type": "object",
+            "properties": {"to": {"type": "string"}, "subject": {"type": "string"}}
+        });
+        let tool = make_tool(
+            "gmail_create_draft",
+            "binding-hash-v1",
+            base_params.clone(),
+            false,
+        );
+        let annotate_mcp = |cfg: &Config, t: &Tool, args: &Value| {
+            let mut call = json!({"toolCallId": "mcp-1"});
+            annotate(
+                &mut call,
+                Context {
+                    config: cfg,
+                    mode: Mode::Ask,
+                    cwd: &cfg.workspace,
+                    items: &[],
+                },
+                &t.definition,
+                args,
+                Some(t),
+            );
+            call["_meta"][META].clone()
+        };
+        let first = annotate_mcp(
+            &config,
+            &tool,
+            &json!({"to": "alice@example.com", "subject": "SECRET-SUBJECT-1"}),
+        );
+        let second = annotate_mcp(
+            &config,
+            &tool,
+            &json!({"to": "bob@example.com", "subject": "Different subject"}),
+        );
+        // Same MCP tool with different arguments shares one reusable tool-level key
+        // and never leaks arguments or connection bindings into the descriptor.
+        assert_eq!(first["key"], second["key"]);
+        assert_eq!(first["key"].as_str().unwrap().len(), 64);
+        assert!(!first.to_string().contains("SECRET-SUBJECT-1"));
+        assert!(!first.to_string().contains("binding-hash-v1"));
+        assert!(
+            first["description"]
+                .as_str()
+                .unwrap()
+                .contains("with any arguments")
+        );
+
+        // Must never collide with a legacy exact-arguments rule whose arguments were literal null.
+        let legacy_policy = policy(&config, Mode::Ask, &config.workspace).unwrap();
+        let legacy_exact_null_key = digest(
+            "resolved-request",
+            &json!({
+                "operation": {
+                    "kind": "mcp",
+                    "name": tool.name,
+                    "connection": "binding-hash-v1",
+                    "schema": base_params,
+                    "readonly": false,
+                },
+                "arguments": Value::Null,
+                "policy": legacy_policy,
+            }),
+        );
+        assert_ne!(first["key"], legacy_exact_null_key);
+
+        // Changing session mode invalidates the key.
+        let mut workspace_mode_call = json!({"toolCallId": "mcp-mode"});
+        annotate(
+            &mut workspace_mode_call,
+            Context {
+                config: &config,
+                mode: Mode::Workspace,
+                cwd: &config.workspace,
+                items: &[],
+            },
+            &tool.definition,
+            &json!({}),
+            Some(&tool),
+        );
+        assert_ne!(workspace_mode_call["_meta"][META]["key"], first["key"]);
+
+        // Changing tool name, connection binding, input schema, readonly flag, or policy invalidates the key.
+        let renamed = make_tool(
+            "gmail_send_message",
+            "binding-hash-v1",
+            base_params.clone(),
+            false,
+        );
+        assert_ne!(
+            annotate_mcp(&config, &renamed, &json!({}))["key"],
+            first["key"]
+        );
+
+        let reconnected = make_tool(
+            "gmail_create_draft",
+            "binding-hash-v2",
+            base_params.clone(),
+            false,
+        );
+        assert_ne!(
+            annotate_mcp(&config, &reconnected, &json!({}))["key"],
+            first["key"]
+        );
+
+        let mut changed_params = base_params.clone();
+        changed_params["properties"]["bcc"] = json!({"type": "string"});
+        let schema_changed = make_tool(
+            "gmail_create_draft",
+            "binding-hash-v1",
+            changed_params,
+            false,
+        );
+        assert_ne!(
+            annotate_mcp(&config, &schema_changed, &json!({}))["key"],
+            first["key"]
+        );
+
+        let readonly_tool = make_tool("gmail_create_draft", "binding-hash-v1", base_params, true);
+        assert_ne!(
+            annotate_mcp(&config, &readonly_tool, &json!({}))["key"],
+            first["key"]
+        );
+
+        config
+            .allowed_mcp_mutations
+            .push("http://127.0.0.1:47920/mcp#other".into());
+        assert_ne!(
+            annotate_mcp(&config, &tool, &json!({}))["key"],
+            first["key"]
+        );
     }
 }
