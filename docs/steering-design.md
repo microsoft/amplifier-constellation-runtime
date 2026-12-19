@@ -7,12 +7,14 @@ owns cross-component meanings.
 
 ## Model support and provider integration
 
-The shared [model-support agreement](https://github.com/microsoft/amplifier-constellation/blob/main/contracts/engine-compatibility.md)
-owns support policy. This engine's [provider definitions](providers.md),
+The shared [engine-compatibility agreement](https://github.com/microsoft/amplifier-constellation/blob/main/contracts/engine-compatibility.md)
+owns cross-engine compatibility and explicit-choice policy; Native Runtime's
+[execution agreement](../contracts/execution.md) owns this engine's transport
+and model-generation commitment. This engine's [provider definitions](providers.md),
 [provider identity](provider-identity.md) and [explicit session choices](acp-optional-capabilities.md#session-model-and-reasoning-choices)
 define concrete configuration, history compatibility and request behavior.
 Provider catalogs and account availability must be inspected when selecting work;
-this contract does not maintain a dated model inventory.
+this design does not maintain a dated model inventory.
 
 ### Native OpenAI generation
 
