@@ -141,6 +141,34 @@ pub struct Tool {
     index: usize,
 }
 
+#[cfg(test)]
+impl Tool {
+    pub(crate) fn test_fixture(
+        server: &str,
+        name: &str,
+        parameters: Value,
+        readonly: bool,
+        endpoint: Option<&str>,
+        approval_binding: Option<&str>,
+    ) -> Self {
+        Self {
+            server: server.into(),
+            name: name.into(),
+            definition: json!({
+                "name": format!("mcp__{}__{name}", server.replace('-', "_")),
+                "parameters": parameters,
+            }),
+            readonly,
+            endpoint: endpoint.map(Into::into),
+            approval_binding: approval_binding.map(Into::into),
+            kind: ToolKind::Call {
+                param_headers: Vec::new(),
+            },
+            index: 0,
+        }
+    }
+}
+
 /// Delivery is best-effort: even a delivered cancellation does not prove that an
 /// external side effect stopped. This report intentionally contains no endpoint
 /// URLs, headers, or tool arguments.
