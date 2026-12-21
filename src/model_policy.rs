@@ -8,16 +8,29 @@ pub fn catalog() -> Value {
  "openai":[{"class":"astra","model":"gpt-6.3-astra"},{"class":"sol","model":"gpt-6.2-sol"},{"class":"terra","model":"gpt-6.1-terra"},{"class":"luna","model":"gpt-6-luna"}],
  "anthropic":[{"class":"fable","model":"claude-fable-5-2"},{"class":"opus","model":"claude-opus-5-6"},{"class":"sonnet","model":"claude-sonnet-5-6"},{"class":"haiku","model":"claude-haiku-5-5"}],
  "gemini":[{"class":"reasoning","model":"gemini-4-argon"},{"class":"neon","model":"gemini-4-neon"},{"class":"hydrogen","model":"gemini-4-hydrogen"},{"class":"flash","model":"gemini-3.8-flash"},{"class":"flash-lite","model":"gemini-3.5-flash-lite"}],
- "unlistedModels":"An OpenAI or Claude model name outside this catalog is refused unless the owner sets provider.allow_unverified_model. Native OpenAI opt-in remains limited to numeric GPT-6-and-later names; retired or unclassified generations stay refused. An accepted name is sent unchanged, reported as unverified, never substituted and never added to this catalog.",
+ "unlistedModels":"An OpenAI or Claude model name outside this catalog (and its retained superseded previous-generation entries) is refused unless the owner sets provider.allow_unverified_model. Native OpenAI opt-in remains limited to numeric GPT-6-and-later names; retired or unclassified generations stay refused. An accepted name is sent unchanged, reported as unverified, never substituted and never added to this catalog.",
  "specialists":"Image, audio and decision models use independent capability configuration.",
  "otherRoutes":"Azure deployment names, local servers and gateways require route-specific capability validation; third-party ACP engines own their model policies."})
+}
+/// Superseded previous-generation models retained for existing installations
+/// so upgrading the runtime does not break saved configurations.
+const PRIOR_OPENAI_MODELS: &[&str] = &["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra"];
+const PRIOR_ANTHROPIC_MODELS: &[&str] =
+    &["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"];
+fn is_prior_catalog_model(kind: ProviderKind, model: &str) -> bool {
+    match kind {
+        ProviderKind::Openai => PRIOR_OPENAI_MODELS.contains(&model),
+        ProviderKind::Anthropic => PRIOR_ANTHROPIC_MODELS.contains(&model),
+        _ => false,
+    }
 }
 /// How a configured model name relates to the dated catalog. A statement about
 /// the name only; it never verifies an account, route or model capability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CatalogStatus {
-    /// Named in this version's catalog for its provider.
+    /// Named in this version's catalog for its provider, or a retained
+    /// superseded previous-generation entry kept accepted on upgrade.
     Listed,
     /// A vendor model name outside the catalog. Valid only with the owner's
     /// explicit `allow_unverified_model`; this runtime has no record for it.
@@ -44,6 +57,7 @@ pub fn catalog_status(kind: ProviderKind, model: &str) -> CatalogStatus {
         .unwrap()
         .iter()
         .any(|m| m["model"] == model)
+        || is_prior_catalog_model(kind, model)
     {
         CatalogStatus::Listed
     } else {
@@ -230,12 +244,64 @@ mod tests {
 
     #[test]
     fn reasoning_required_models_reject_none_effort() {
-        for model in ["gpt-6.3-astra", "gpt-6.2-sol"] {
+        for model in [
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+        ] {
             let mut provider = Provider::preset(ProviderKind::Openai, model.into());
             provider.reasoning_effort = Some("none".into());
             assert!(
                 validate(&provider).is_err(),
                 "{model} must reject reasoning_effort=none"
+            );
+        }
+    }
+
+    #[test]
+    fn superseded_previous_catalog_models_remain_accepted_without_opt_in() {
+        let current_catalog = catalog().to_string();
+        for (kind, model) in [
+            (ProviderKind::Openai, "gpt-6.1-sol"),
+            (ProviderKind::Openai, "gpt-6-astra"),
+            (ProviderKind::Openai, "gpt-6.2-astra"),
+            (ProviderKind::Anthropic, "claude-sonnet-5-5"),
+            (ProviderKind::Anthropic, "claude-opus-5-5"),
+            (ProviderKind::Anthropic, "claude-fable-5-1"),
+        ] {
+            let provider = Provider::preset(kind, model.into());
+            assert!(!provider.allow_unverified_model);
+            assert_eq!(
+                catalog_status(kind, model),
+                CatalogStatus::Listed,
+                "{model} must remain listed for existing installations"
+            );
+            assert!(
+                validate(&provider).is_ok(),
+                "{model} must pass validate() without allow_unverified_model"
+            );
+            assert!(
+                !current_catalog.contains(model),
+                "catalog() must advertise only the latest model per class, not {model}"
+            );
+        }
+        for (kind, model) in [
+            (ProviderKind::Openai, "gpt-5.4"),
+            (ProviderKind::Openai, "gpt-6.9-future"),
+            (ProviderKind::Anthropic, "claude-opus-9-9"),
+            (ProviderKind::Anthropic, "claude-sonnet-9-9"),
+        ] {
+            let provider = Provider::preset(kind, model.into());
+            assert_eq!(
+                catalog_status(kind, model),
+                CatalogStatus::Unverified,
+                "{model} must stay unverified"
+            );
+            assert!(
+                validate(&provider).is_err(),
+                "{model} must fail validate() without allow_unverified_model"
             );
         }
     }

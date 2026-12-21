@@ -104,7 +104,7 @@ The agent keeps its instance identity, workspace, and saved history. An executio
 
 ## Validation and scope
 
-Live checks used OpenAI `gpt-6.1-sol`, Anthropic `claude-sonnet-5-5` with adaptive thinking, and Gemini `gemini-3.8-flash`. Each wrote and read a file with native tools, passed an independent exact-byte check, restarted, and recalled a unique value from its saved session. These are bounded integration checks, not broad model-quality comparisons.
+Earlier live checks used OpenAI `gpt-6.1-sol`, Anthropic `claude-sonnet-5-5` with adaptive thinking, and Gemini `gemini-3.8-flash`. Each wrote and read a file with native tools, passed an independent exact-byte check, restarted, and recalled a unique value from its saved session. These are bounded historical integration checks, not broad model-quality comparisons; newer December 2026 catalog entries (`gpt-6.3-astra`, `gpt-6.2-sol`, `claude-fable-5-2`, `claude-opus-5-6`, `claude-sonnet-5-6`, `gemini-4-neon`, `gemini-4-hydrogen`) are catalog-declared from provider documentation and local wire-contract checks, not covered by live account runs here.
 
 All eight HTTP presets have local wire-contract checks through real ACP subprocesses: fragmented streams, tool arguments/results, approval, cancellation, incomplete responses, native continuation, and restart. Mock and the installer have separate local checks. Azure, Ollama, vLLM, generic chat, and LiteLLM have **not** been checked against real deployments in this pass. Their tests do not establish availability on a user's server.
 
@@ -143,19 +143,34 @@ Protocol references: [Anthropic streaming](https://platform.claude.com/docs/en/b
 
 ## Current model selection
 
-`management schema` exposes a dated model catalog with a concrete current model
-for each useful class. OpenAI generation uses GPT-6 family models through Responses
-WebSockets; it does not retry over HTTP or silently select an older model. Claude
-uses Fable 5.1 and Opus, Sonnet, and Haiku 5.5 with adaptive thinking. The catalog
-also lists Gemini 4 Argon, 3.8 Flash, and 3.5 Flash-Lite. Those Gemini entries are
-documentation-verified choices, not claims of live account access. Specialist
-image, audio, and decision configurations remain independent. Azure deployment
-names, local servers, and gateways retain their own routing/capability checks.
+`management schema` exposes a dated model catalog (`asOf: 2026-12-21`) with a
+concrete current model for each useful class:
+
+- **OpenAI:** `gpt-6.3-astra` (astra), `gpt-6.2-sol` (sol), `gpt-6.1-terra`
+  (terra), and `gpt-6-luna` (luna), using Responses WebSockets without HTTP
+  fallback or silent model substitution.
+- **Anthropic:** `claude-fable-5-2` (fable), `claude-opus-5-6` (opus),
+  `claude-sonnet-5-6` (sonnet), and `claude-haiku-5-5` (haiku), with adaptive
+  thinking.
+- **Gemini:** `gemini-4-argon` (reasoning), `gemini-4-neon` (neon),
+  `gemini-4-hydrogen` (hydrogen), `gemini-3.8-flash` (flash), and
+  `gemini-3.5-flash-lite` (flash-lite).
+
+Catalog entries are documentation-declared choices validated against local wire
+contracts, not claims of live account access or universal live runs. To avoid
+breaking existing installations on upgrade, superseded previous-generation
+models (`gpt-6-astra`, `gpt-6.1-sol`, `gpt-6.2-astra`, `claude-fable-5-1`,
+`claude-opus-5-5`, and `claude-sonnet-5-5`) remain accepted by validation as
+`listed` without requiring `allow_unverified_model`, while `management schema`
+advertises only the current class entries. Specialist image, audio, and decision
+configurations remain independent. Azure deployment names, local servers, and
+gateways retain their own routing/capability checks.
 
 ### A model the catalog does not list yet
 
 For the `openai` and `anthropic` providers, a `gpt-*`, `o1*`, `o3*`, `o4*` or
-`claude-*` model name outside the catalog is refused by default. That catches
+`claude-*` model name outside the catalog (and its retained superseded
+previous-generation entries) is refused by default. That catches
 typing mistakes and retired names. It also means that a model released after
 this runtime version cannot be chosen by name alone. The owner can accept one
 such name explicitly:
