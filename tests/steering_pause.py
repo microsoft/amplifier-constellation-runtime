@@ -16,7 +16,7 @@ class Tests(capabilities.Tests):
   capabilities.Handler.do_POST=delayed
   try:
    self.server.case['chat']='anthropic'
-   self.cfg['provider'].update(kind='anthropic',model='claude-sonnet-5-5',native={'tools':[{'type':'web_search_20250305','name':'web_search','max_uses':1}]})
+   self.cfg['provider'].update(kind='anthropic',model='claude-sonnet-5-6',native={'tools':[{'type':'web_search_20250305','name':'web_search','max_uses':1}]})
    c=self.client();sid=self.new(c)
    pid=c.request('session/prompt',{'sessionId':sid,'prompt':[{'type':'text','text':'Look up the original question'}]})
    self.assertTrue(entered.wait(5))

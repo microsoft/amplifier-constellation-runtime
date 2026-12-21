@@ -12,7 +12,7 @@ async fn container_commands_require_owner_boundary_and_preserve_cancellation() {
     let mut config = Config::initial(
         dir.path().into(),
         "Container fixture".into(),
-        "gpt-6.1-sol".into(),
+        "gpt-6.2-sol".into(),
     );
     assert_eq!(config.command_boundary, CommandBoundary::Workspace);
     config.command_boundary = CommandBoundary::Container;

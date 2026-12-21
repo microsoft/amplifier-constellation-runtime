@@ -33,7 +33,7 @@ fn inspect_can_repair_retired_models_but_execution_stays_rejected() {
         assert!(String::from_utf8_lossy(&rejected.stderr).contains("supported classes"));
         assert!(rejected.stdout.is_empty());
     }
-    config.provider.model = "gpt-6.1-sol".into();
+    config.provider.model = "gpt-6.2-sol".into();
     let candidate = temp.path().join("candidate.json");
     std::fs::write(&candidate, serde_json::to_vec(&config).unwrap()).unwrap();
     let updated = run(&[

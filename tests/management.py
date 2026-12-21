@@ -51,7 +51,7 @@ class Tests(unittest.TestCase):
         del config['provider']['allow_unverified_model'];candidate.write_text(json.dumps(config))
         self.assertIn('allow_unverified_model',self.run_cli('config-validate',candidate,check=False).stderr)
         # A listed model needs no opt-in and saves none; other routes have nothing to opt in to.
-        self.run_cli('configure-provider','--provider','anthropic','--model','claude-sonnet-5-5')
+        self.run_cli('configure-provider','--provider','anthropic','--model','claude-sonnet-5-6')
         inspected=json.loads(self.run_cli('config-inspect').stdout)
         self.assertNotIn('allow_unverified_model',inspected['config']['provider'])
         self.assertEqual(inspected['capabilities']['model_catalog_status'],'listed')
@@ -60,6 +60,33 @@ class Tests(unittest.TestCase):
         schema=json.loads(self.run_cli('config-schema').stdout)
         self.assertEqual(schema['$defs']['Provider']['properties']['allow_unverified_model']['type'],'boolean')
         self.assertNotIn('allow_unverified_model',schema['$defs']['Provider']['required'])
+    def test_superseded_previous_catalog_models_validate_as_listed_without_opt_in(self):
+        schema_catalog=json.dumps(json.loads(self.run_cli('config-schema').stdout)['x-agent-runtime']['model_catalog'])
+        for provider,model in (
+            ('openai','gpt-6.1-sol'),
+            ('openai','gpt-6-astra'),
+            ('openai','gpt-6.2-astra'),
+            ('anthropic','claude-sonnet-5-5'),
+            ('anthropic','claude-opus-5-5'),
+            ('anthropic','claude-fable-5-1'),
+        ):
+            with self.subTest(provider=provider,model=model):
+                self.run_cli('configure-provider','--provider',provider,'--model',model)
+                inspected=json.loads(self.run_cli('config-inspect').stdout)
+                self.assertTrue(inspected['validation']['valid'])
+                self.assertNotIn('allow_unverified_model',inspected['config']['provider'])
+                self.assertEqual(inspected['capabilities']['model_catalog_status'],'listed')
+                candidate=Path(self.temp.name)/f'{provider}-{model}.json'
+                candidate.write_text(json.dumps(inspected['config']))
+                validated=json.loads(self.run_cli('config-validate',candidate).stdout)
+                self.assertTrue(validated['valid'])
+                self.assertEqual(validated['model_catalog_status'],'listed')
+                self.assertNotIn(model,schema_catalog)
+        for provider,model in (('openai','gpt-5.4'),('anthropic','claude-opus-9-9')):
+            with self.subTest(refused_provider=provider,refused_model=model):
+                refused=self.run_cli('configure-provider','--provider',provider,'--model',model,check=False)
+                self.assertNotEqual(refused.returncode,0)
+                self.assertIn('allow_unverified_model',refused.stderr)
     def test_native_openai_opt_in_preserves_generation_retirement_without_writing(self):
         before=(self.home/'runtime.json').read_bytes()
         for model in ('gpt-3.5-turbo','gpt-4o','gpt-5.2','o1','o3','o4-mini','gpt-next','gpt-6x'):

@@ -124,7 +124,7 @@ owner can add `model_options` to `runtime.json`, alongside `provider`:
 {
   "model_options": [
     {
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.2-sol",
       "name": "Sol",
       "reasoning_effort": "medium",
       "reasoning_efforts": ["low", "medium", "high"]

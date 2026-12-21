@@ -90,7 +90,7 @@ class Tests(unittest.TestCase):
         if self.c:self.c.close()
         self.server.shutdown();self.server.server_close();self.tmp.cleanup()
     def start(self,kind,threshold=None,**context):
-        model='gpt-6.1-sol' if kind=='openai' else 'claude-opus-5-5'
+        model='gpt-6.2-sol' if kind=='openai' else 'claude-opus-5-6'
         subprocess.run([str(protocol.BINARY),'--home',str(self.home),'init','--workspace',str(self.work),'--model',model],capture_output=True,check=True)
         p=self.home/'runtime.json';cfg=json.loads(p.read_text());cfg['provider'].update(kind=kind,model=model,endpoint=f'http://127.0.0.1:{self.server.server_port}/'+('responses' if kind=='openai' else 'messages'),api_key_env='RUNTIME_FIXTURE_KEY',reasoning_effort=None)
         cfg['limits']['max_context_bytes']=64000

@@ -5,7 +5,7 @@ from pathlib import Path
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--binary',required=True,type=Path)
 p.add_argument('--home',required=True,type=Path)
-p.add_argument('--model',default='gpt-6.1-sol')
+p.add_argument('--model',default='gpt-6.2-sol')
 p.add_argument('--provider',default='openai')
 p.add_argument('--key-env')
 p.add_argument('--endpoint')

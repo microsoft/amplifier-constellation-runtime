@@ -889,7 +889,7 @@ mod tests {
             ProviderKind::Vllm,
             ProviderKind::Anthropic,
         ] {
-            config.provider = Provider::preset(kind, "claude-sonnet-5-5".into());
+            config.provider = Provider::preset(kind, "claude-sonnet-5-6".into());
             config.provider.token_limit_parameter = TokenLimitParameter::MaxCompletionTokens;
             let error = config.validate(&home).unwrap_err().to_string();
             assert!(
@@ -905,7 +905,7 @@ mod tests {
         let (home, work) = (temp.path().join("state"), temp.path().join("work"));
         std::fs::create_dir(&home).unwrap();
         std::fs::create_dir(&work).unwrap();
-        let mut config = Config::initial(work, "Fixture".into(), "gpt-6.1-sol".into());
+        let mut config = Config::initial(work, "Fixture".into(), "gpt-6.2-sol".into());
         assert_eq!(config.limits.max_model_calls, 0);
         assert_eq!(config.limits.max_tool_calls, 0);
         config.validate(&home).unwrap();

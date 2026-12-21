@@ -20,7 +20,7 @@ Create an agent home and choose a separate workspace:
 
 ```sh
 ./agent-runtime --home "$PWD/instance" init \
-  --workspace "$PWD/workspace" --name "My agent" --model gpt-6.1-sol
+  --workspace "$PWD/workspace" --name "My agent" --model gpt-6.2-sol
 ```
 
 For this OpenAI example, supply `OPENAI_API_KEY` privately in the process
