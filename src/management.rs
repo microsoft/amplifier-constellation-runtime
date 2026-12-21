@@ -184,7 +184,7 @@ mod tests {
         assert!(load_candidate(&home, &home.join("runtime.json")).is_err());
         assert!(configure(&home, &config, old["revision"].as_str().unwrap()).is_err());
         let mut replacement = config;
-        replacement.provider.model = "gpt-6.1-sol".into();
+        replacement.provider.model = "gpt-6.2-sol".into();
         configure(&home, &replacement, old["revision"].as_str().unwrap()).unwrap();
         assert_eq!(inspect(&home).unwrap()["validation"]["valid"], true);
         assert_eq!(store.load(&session.id).unwrap().items, session.items);

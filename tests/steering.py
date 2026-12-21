@@ -31,7 +31,7 @@ class Tests(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory();self.home=Path(self.tmp.name)/'state';self.work=Path(self.tmp.name)/'work'
         self.server=ThreadingHTTPServer(('127.0.0.1',0),Wire);self.server.frames=queue.Queue();self.server.connection=queue.Queue();threading.Thread(target=self.server.serve_forever,daemon=True).start()
         self.server.compactions=[];self.server.compact_entered=threading.Event();self.server.compact_release=threading.Event()
-        subprocess.run([str(protocol.BINARY),'--home',str(self.home),'init','--workspace',str(self.work),'--model','gpt-6.1-sol'],check=True,capture_output=True)
+        subprocess.run([str(protocol.BINARY),'--home',str(self.home),'init','--workspace',str(self.work),'--model','gpt-6.2-sol'],check=True,capture_output=True)
         cfg=json.loads((self.home/'runtime.json').read_text());cfg['provider'].update(endpoint=f'http://127.0.0.1:{self.server.server_port}/responses',api_key_env='RUNTIME_FIXTURE_KEY',reasoning_effort=None);(self.home/'runtime.json').write_text(json.dumps(cfg))
         self.c=protocol.Client(self.home);self.assertTrue(self.c.call('initialize',{'protocolVersion':1,'clientCapabilities':{}})['result']['_meta']['steering']['supported'])
         self.sid=self.c.call('session/new',{'cwd':str(self.work),'mcpServers':[]})['result']['sessionId'];self.wire=None

@@ -174,7 +174,7 @@ impl ProviderOptions {
         let model = self
             .model
             .or_else(|| match self.provider {
-                ProviderKind::Openai => Some("gpt-6.1-sol".into()),
+                ProviderKind::Openai => Some("gpt-6.2-sol".into()),
                 ProviderKind::Mock => Some("mock".into()),
                 _ => None,
             })

@@ -51,7 +51,7 @@ class Tests(unittest.TestCase):
         del config['provider']['allow_unverified_model'];candidate.write_text(json.dumps(config))
         self.assertIn('allow_unverified_model',self.run_cli('config-validate',candidate,check=False).stderr)
         # A listed model needs no opt-in and saves none; other routes have nothing to opt in to.
-        self.run_cli('configure-provider','--provider','anthropic','--model','claude-sonnet-5-5')
+        self.run_cli('configure-provider','--provider','anthropic','--model','claude-sonnet-5-6')
         inspected=json.loads(self.run_cli('config-inspect').stdout)
         self.assertNotIn('allow_unverified_model',inspected['config']['provider'])
         self.assertEqual(inspected['capabilities']['model_catalog_status'],'listed')

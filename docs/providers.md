@@ -51,7 +51,7 @@ Supply credentials privately in the process environment before connecting. Recon
 ```sh
 # Claude adaptive thinking; requires a model supporting this mode.
 agent-runtime --home /absolute/path/to/agent configure-provider \
-  --provider anthropic --model claude-sonnet-5-5 --reasoning-effort medium
+  --provider anthropic --model claude-sonnet-5-6 --reasoning-effort medium
 
 # Gemini; use --key-env GEMINI_API_KEY if that is your chosen variable.
 agent-runtime --home /absolute/path/to/agent configure-provider \
