@@ -518,7 +518,6 @@ fn build_mcp_param_headers(
 
 impl Tools {
     pub async fn connect(specs: &[Value]) -> Result<Self> {
-        ensure!(specs.len() <= 8, "At most eight MCP servers per session");
         let mut set = Self {
             peers: vec![],
             server_indices: vec![],
@@ -557,9 +556,10 @@ impl Tools {
                     None
                 };
                 let mut cursor = Value::Null;
+                let mut seen_cursors = HashSet::new();
                 let mut tools_ttl_ms = None;
                 let mut tools_cache_scope = None;
-                for _ in 0..8 {
+                loop {
                     let params = if cursor.is_null() {
                         json!({})
                     } else {
@@ -593,7 +593,6 @@ impl Tools {
                         } else {
                             Vec::new()
                         };
-                        ensure!(definitions.len() < 120, "MCP tool budget exceeded");
                         let original = tool["name"].as_str().context("MCP tool name missing")?;
                         let alias = format!(
                             "mcp_{i}_{}",
@@ -633,8 +632,12 @@ impl Tools {
                     if cursor.is_null() {
                         break;
                     }
+                    let cursor_key = cursor.to_string();
+                    ensure!(
+                        seen_cursors.insert(cursor_key),
+                        "MCP tools/list returned a repeated pagination cursor"
+                    );
                 }
-                ensure!(cursor.is_null(), "MCP tool pages exceeded limit");
 
                 let supports_tasks = negotiated.stateless
                     && negotiated
@@ -729,10 +732,6 @@ impl Tools {
             };
             match result {
                 Ok((peer, definitions, metadata)) => {
-                    ensure!(
-                        set.tools.len() + definitions.len() <= 120,
-                        "MCP tool budget exceeded"
-                    );
                     set.tools.extend(definitions);
                     set.peers.push(Mutex::new(peer));
                     set.server_indices.push(i);
@@ -1816,5 +1815,78 @@ mod protocol_2026_07_28_tests {
                 "unexpected error for {name}: {err:#}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn connect_allows_more_than_eight_mcp_servers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let parsed: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                    let id = parsed.get("id").cloned().unwrap_or(json!(1));
+                    let method = parsed["method"].as_str().unwrap_or("");
+                    let resp_body = match method {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-11-25",
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "fixture", "version": "1.0"}
+                            }
+                        }),
+                        "tools/list" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": (0..12).map(|t| json!({
+                                    "name": format!("ping_{t}"),
+                                    "description": "Ping",
+                                    "inputSchema": {"type": "object", "properties": {}}
+                                })).collect::<Vec<_>>()
+                            }
+                        }),
+                        _ => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+                    };
+                    let payload = serde_json::to_vec(&resp_body).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&payload).await;
+                });
+            }
+        });
+
+        let specs: Vec<Value> = (0..12)
+            .map(|n| {
+                json!({
+                    "type": "http",
+                    "name": format!("server-{n}"),
+                    "url": format!("http://{addr}/mcp/{n}"),
+                    "headers": []
+                })
+            })
+            .collect();
+        let tools = Tools::connect(&specs)
+            .await
+            .expect("connecting 12 MCP servers with 144 tools should succeed");
+        assert_eq!(tools.tools.len(), 144);
+        assert_eq!(tools.servers.len(), 12);
+        drop(tools);
+        server.abort();
     }
 }
