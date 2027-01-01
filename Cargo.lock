@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "agent-runtime"
-version = "0.15.23"
+version = "0.15.24"
 dependencies = [
  "amplifier-acp-connection",
  "anyhow",
