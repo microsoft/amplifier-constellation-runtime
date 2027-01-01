@@ -17,6 +17,7 @@ use tokio::{
 const CANCEL_TIMEOUT: Duration = Duration::from_millis(500);
 const STDIO_CANCEL_GRACE: Duration = Duration::from_millis(100);
 const DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUIRED_DISCOVER_TIMEOUT: Duration = Duration::from_secs(60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 const LATEST_MODERN_VERSION: &str = "2026-07-28";
@@ -518,6 +519,13 @@ fn build_mcp_param_headers(
 
 impl Tools {
     pub async fn connect(specs: &[Value]) -> Result<Self> {
+        Self::connect_with_required_timeout(specs, REQUIRED_DISCOVER_TIMEOUT).await
+    }
+
+    async fn connect_with_required_timeout(
+        specs: &[Value],
+        required_discover_timeout: Duration,
+    ) -> Result<Self> {
         let mut set = Self {
             peers: vec![],
             server_indices: vec![],
@@ -679,7 +687,6 @@ impl Tools {
                             ToolKind::TasksCancel,
                         ),
                     ] {
-                        ensure!(definitions.len() < 120, "MCP tool budget exceeded");
                         let alias = format!("mcp_{i}_{suffix}");
                         ensure!(!definitions.contains_key(&alias), "MCP tool name collision");
                         let definition = json!({
@@ -720,15 +727,19 @@ impl Tools {
                 };
                 Ok::<_, anyhow::Error>((peer, definitions, metadata))
             };
-            // Optional integrations must not hold unrelated sessions hostage. No
-            // tool calls are retried: this timeout covers discovery only.
+            // Optional integrations must not hold unrelated sessions hostage; required
+            // integrations still bound total discovery time so a broken server cannot hang
+            // pagination forever. No tool calls are retried: this timeout covers discovery only.
             let result = if optional {
                 tokio::time::timeout(Duration::from_secs(5), connection)
                     .await
                     .context("Optional MCP discovery timed out")
                     .and_then(|r| r)
             } else {
-                connection.await
+                tokio::time::timeout(required_discover_timeout, connection)
+                    .await
+                    .context("MCP discovery timed out")
+                    .and_then(|r| r)
             };
             match result {
                 Ok((peer, definitions, metadata)) => {
@@ -1887,6 +1898,182 @@ mod protocol_2026_07_28_tests {
         assert_eq!(tools.tools.len(), 144);
         assert_eq!(tools.servers.len(), 12);
         drop(tools);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pagination_over_eight_pages_tasks_over_120_tools_and_repeated_cursor_rejection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let parsed: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                    let id = parsed.get("id").cloned().unwrap_or(json!(1));
+                    let method = parsed["method"].as_str().unwrap_or("");
+                    let resp_body = match (path, method) {
+                        ("/paged", "server/discover") => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "resultType": "complete",
+                                "supportedVersions": ["2025-11-25", "2026-07-28"],
+                                "capabilities": {"tools": {}, "extensions": {EXT_TASKS: {}}},
+                                "_meta": {
+                                    "io.modelcontextprotocol/serverInfo": {
+                                        "name": "paged-tasks",
+                                        "version": "1.0"
+                                    }
+                                }
+                            }
+                        }),
+                        ("/paged", "tools/list") => {
+                            let page: usize = parsed["params"]
+                                .get("cursor")
+                                .and_then(Value::as_str)
+                                .and_then(|c| c.strip_prefix("p"))
+                                .and_then(|n| n.parse().ok())
+                                .unwrap_or(0);
+                            let tools: Vec<Value> = (0..12)
+                                .map(|t| {
+                                    json!({
+                                        "name": format!("tool_{page}_{t}"),
+                                        "description": "Paged tool",
+                                        "inputSchema": {"type": "object", "properties": {}}
+                                    })
+                                })
+                                .collect();
+                            let mut result = json!({"tools": tools, "resultType": "complete"});
+                            if page < 10 {
+                                result["nextCursor"] = json!(format!("p{}", page + 1));
+                            }
+                            json!({"jsonrpc": "2.0", "id": id, "result": result})
+                        }
+                        ("/cycle", "initialize") => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-11-25",
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "cycle", "version": "1.0"}
+                            }
+                        }),
+                        ("/cycle", "tools/list") => {
+                            let next = match parsed["params"].get("cursor").and_then(Value::as_str)
+                            {
+                                None => "a",
+                                Some("a") => "b",
+                                _ => "a",
+                            };
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": [],
+                                    "nextCursor": next
+                                }
+                            })
+                        }
+                        ("/hang", "initialize") => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-11-25",
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "hang", "version": "1.0"}
+                            }
+                        }),
+                        ("/hang", "tools/list") => {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            let page: usize = parsed["params"]
+                                .get("cursor")
+                                .and_then(Value::as_str)
+                                .and_then(|c| c.strip_prefix("h"))
+                                .and_then(|n| n.parse().ok())
+                                .unwrap_or(0);
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": [],
+                                    "nextCursor": format!("h{}", page + 1)
+                                }
+                            })
+                        }
+                        _ => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+                    };
+                    let payload = serde_json::to_vec(&resp_body).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&payload).await;
+                });
+            }
+        });
+
+        // 11 pages * 12 tools = 132 ordinary tools + 2 synthetic task tools = 134 total.
+        let paged = Tools::connect(&[json!({
+            "type": "http",
+            "name": "paged-tasks",
+            "url": format!("http://{addr}/paged"),
+            "headers": []
+        })])
+        .await
+        .expect("task-enabled server with 11 pages and 132 ordinary tools should succeed");
+        assert_eq!(paged.tools.len(), 134);
+        assert!(paged.tools.contains_key("mcp_0_tasks_get"));
+        assert!(paged.tools.contains_key("mcp_0_tasks_cancel"));
+        drop(paged);
+
+        // Repeated cursor cycle fails closed.
+        let err = Tools::connect(&[json!({
+            "type": "http",
+            "name": "cycle",
+            "url": format!("http://{addr}/cycle"),
+            "headers": []
+        })])
+        .await
+        .err()
+        .expect("repeated pagination cursor must fail");
+        assert!(
+            format!("{err:#}").contains("repeated pagination cursor"),
+            "unexpected cycle error: {err:#}"
+        );
+
+        // Infinite distinct-cursor pagination terminates under overall discovery timeout.
+        let timeout_err = Tools::connect_with_required_timeout(
+            &[json!({
+                "type": "http",
+                "name": "hang",
+                "url": format!("http://{addr}/hang"),
+                "headers": []
+            })],
+            Duration::from_millis(180),
+        )
+        .await
+        .err()
+        .expect("infinite pagination must terminate at discovery timeout");
+        assert!(
+            format!("{timeout_err:#}").contains("MCP discovery timed out"),
+            "unexpected timeout error: {timeout_err:#}"
+        );
         server.abort();
     }
 }
